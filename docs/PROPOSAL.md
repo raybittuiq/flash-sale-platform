@@ -1,0 +1,717 @@
+# Technical Strategy & Architecture Proposal
+## Spike-Resilient Flash Sale & Ticketing Platform
+
+---
+
+## 1. Problem Understanding & Goals
+
+### 1.1 Failure Modes Under a 250x Traffic Spike
+
+A naive architecture — stateless app servers behind a load balancer, talking directly to a relational database — collapses under a 250x spike in a predictable sequence:
+
+**Hot rows / hot keys**
+
+The inventory record for a popular item becomes a single row that every reservation attempt must lock and update. With 500K req/sec, this single row is under simultaneous contention from thousands of connections. PostgreSQL row-level locking serializes these writes; throughput collapses to what a single locked row can handle (a few hundred TPS at best), while all other transactions queue behind it.
+
+**Connection exhaustion**
+
+A naive setup opens one database connection per active request (or uses a fixed pool far smaller than the spike). At 500K req/sec with even 50ms average DB time per request, you need 25,000 simultaneous connections. PostgreSQL's practical limit is ~200–500 before memory pressure and context-switching degrade performance severely. PgBouncer can help, but without a queue in front of the reservation path, you still funnel every request to the DB.
+
+**Retry storms / thundering herd**
+
+When the first wave of requests times out, clients retry — often immediately and without jitter. This produces a secondary spike on top of the already-saturated system. If 10M users retry with a 1-second backoff (no jitter), you get a synchronized flood every second. Downstream services that briefly recover get immediately re-saturated.
+
+**Race conditions / double-sell**
+
+A naive `SELECT count FROM inventory WHERE item_id = X` followed by `UPDATE inventory SET count = count - 1` is a read-modify-write cycle. Under concurrency, two transactions can both read the same non-zero count, both proceed, and both decrement — selling the same unit twice. Even with `SELECT FOR UPDATE`, this serializes all inventory writes through a single DB lock, hitting the connection exhaustion problem.
+
+**Payment-order inconsistency**
+
+If the system calls the PSP synchronously and then writes the order record, any failure between those two steps (crash, network partition, DB overload) leaves a charged user with no order. Without idempotency keys, the retry of a timed-out payment call can charge twice.
+
+---
+
+### 1.2 Goals for the New System
+
+| Goal | Target |
+|---|---|
+| Peak throughput | 500K req/sec ingested at edge; 50K reservations/sec on reservation path |
+| p99 latency (reservation path) | < 500 ms |
+| Zero overselling | Hard constraint — inventory counter must be atomic |
+| Zero double-charges | Hard constraint — idempotency keys on all PSP calls |
+| Availability | 99.95% (< 4.4 hours/year) |
+| RPO | < 30 seconds (order/payment data) |
+| RTO | < 5 minutes (automated failover) |
+| Time to scale out for unscheduled spike | < 2 minutes (pre-warmed capacity + fast autoscale signals) |
+| Waiting room capacity | 10M concurrent users |
+
+---
+
+### 1.3 Strict Guarantees vs. Degradable Guarantees
+
+**Strict (must never be violated):**
+- No double-sell: each inventory unit sold at most once
+- No double-charge: each user charged at most once per reservation attempt
+- Order records durable: once a payment succeeds, the order is permanently recorded
+- Reservation hold atomicity: a hold either fully succeeds or fully fails; no partial state
+
+**Can degrade gracefully:**
+- Freshness of inventory count shown to browsers: a "47 remaining" display can be 5–30 seconds stale; this is cosmetic
+- Queue ordering: FIFO waiting room is the goal, but minor out-of-order positioning (within a 1-second window) is acceptable vs. complexity of strict global ordering
+- Non-reservation read paths (catalog, event details): can serve stale CDN cache for minutes during extreme load
+- Confirmation email timing: can be delayed by minutes if the async pipeline is backed up; the reservation is still valid
+
+---
+
+## 2. Proposed Architecture
+
+### 2.1 Request Flow (End to End)
+
+```
+[User] → [CDN / Edge]
+              ↓
+         [Bot protection + Rate limiting]
+              ↓
+         [Virtual Waiting Room] ←→ [Redis Sorted Set]
+              ↓ (issued a slot token)
+         [API Gateway]
+              ↓
+         [Reservation Service]  ←→  [Redis: inventory DECR]
+              ↓ (reservation created with TTL hold)
+         [Payment Service]  ←→  [PSP (external)]
+              ↓ (payment confirmed)
+         [Kafka: order.created event]
+              ↓
+         [Order Worker]  ←→  [PostgreSQL: orders table]
+              ↓
+         [Notification Service]  →  [Email/SMS to user]
+```
+
+---
+
+### 2.2 Traffic Shaping at the Edge
+
+**CDN / Edge (CloudFront or Fastly)**
+
+All static assets, catalog pages, and event detail pages are cached at the CDN. During a drop, 95%+ of traffic is read-heavy browsing — serving this from edge cache eliminates it from the origin entirely. Cache TTL for inventory counts (the "X remaining" display) is set to 10–30 seconds; this is the deliberate freshness trade-off.
+
+**Virtual Waiting Room**
+
+The waiting room is the first line of defense against the thundering herd. When a drop goes live:
+
+1. Users hit `/waiting-room` and are issued a **position token** (a UUID stored in Redis as a sorted set member, with arrival timestamp as the score).
+2. The waiting room frontend polls every 2 seconds: "how many people are ahead of me?"
+3. A **slot dispatcher** runs every 100ms and issues **entry tokens** (signed JWTs, 5-minute TTL) to the next N users in the sorted set, where N = current reservation service capacity (derived from queue lag metrics).
+4. Only users holding a valid entry token can hit `/reserve`. The API gateway validates this token at the edge — no origin request for invalid or expired tokens.
+
+This converts an uncontrolled stampede into a metered flow. It also gives a natural kill switch: stop issuing entry tokens to pause the sale.
+
+Redis sorted set capacity: 10M members × ~64 bytes each ≈ 640 MB. Well within a single Redis node; replicated across a Redis Cluster for HA.
+
+**Rate Limiting**
+
+Layered rate limiting:
+- Per-IP: 100 req/min to `/reserve` at the API gateway (Nginx + Lua or Kong rate limit plugin)
+- Per-user (authenticated): 3 reservation attempts per drop (enforced in Redis counter with drop-scoped key)
+- Global rate limit on reservation service: set to 10% above measured PSP capacity (prevents PSP exhaustion)
+
+**Bot Protection**
+
+- Waiting room page includes a proof-of-work challenge (Cloudflare Turnstile or similar) before issuing a position token
+- Behavioral analysis at the edge: uniform timing, missing browser headers, known datacenter IP ranges → challenged or rejected
+- Entry tokens are signed (HMAC-SHA256) and bound to user ID + device fingerprint; not reusable
+
+**Request Coalescing**
+
+For inventory count reads (the "X remaining" display), the API gateway coalesces identical reads: within a 500ms window, 10,000 requests for `GET /items/X/count` return the same cached response. This is implemented via a request coalescing layer (nginx `proxy_cache_lock`) or a shared Redis read-through cache.
+
+---
+
+### 2.3 Inventory Reservation Design
+
+**Atomic Decrement via Redis Lua Script**
+
+```lua
+-- reserve.lua
+local key = KEYS[1]           -- e.g. "inventory:drop_id:item_id"
+local hold_key = KEYS[2]      -- e.g. "hold:reservation_id"
+local ttl = tonumber(ARGV[1]) -- reservation hold TTL in seconds (600)
+local user_id = ARGV[2]
+
+local count = tonumber(redis.call('GET', key))
+if count == nil or count <= 0 then
+    return {0, "SOLD_OUT"}
+end
+
+redis.call('DECR', key)
+redis.call('SETEX', hold_key, ttl, user_id)
+return {1, "OK"}
+```
+
+This runs as a single atomic operation in Redis. No race condition is possible — Redis is single-threaded for command execution. The key design properties:
+
+- `inventory:drop_id:item_id` counter is pre-seeded before the drop goes live (e.g., `SET inventory:drop123:item456 50000`)
+- Each successful decrement creates a **hold record** (`hold:reservation_id`) with a 10-minute TTL
+- If payment succeeds: hold is converted to a confirmed order in Postgres; hold key deleted from Redis
+- If payment fails or TTL expires: a background process (Lua script or Redis keyspace notification) **increments** the counter back — releasing the hold back to inventory
+
+**TTL-Based Holds and Release**
+
+- Redis keyspace notifications are enabled for `expired` events on the `hold:*` namespace
+- A **hold-release consumer** listens for these events and executes `INCR inventory:drop_id:item_id`
+- This is the auto-release path. The reservation service also explicitly releases on payment failure (belt and suspenders).
+- A periodic reconciliation job (every 5 minutes) cross-checks: holds in Redis vs. confirmed orders in Postgres vs. inventory counter — alerts on any discrepancy.
+
+**Hot-Key Handling**
+
+A single popular item creates a single hot key. Redis handles ~100K ops/sec on a single key, but we can shard further:
+
+- **Counter sharding**: maintain N replica counters (e.g., `inventory:drop_id:item_id:shard_0` through `:shard_7`). Requests are routed to a shard by `hash(user_id) % N`. Each shard holds `total_inventory / N` units. This is transparent to the caller; a shard-aware client picks the shard. When a shard hits 0, it's removed from the active set.
+- **Local reservation cache**: each reservation service pod maintains an in-process mini-counter for a small number of units (e.g., 100 per pod). It batch-claims these from Redis periodically and can serve reservations from local state without hitting Redis for every request. If a pod crashes, unclaimed units are released back by the reconciliation job.
+
+---
+
+### 2.4 Async Order Pipeline
+
+**Queue Choice: Kafka**
+
+Already operated in the stack; well-understood operationally. Key properties needed:
+- Durable, replayable event log
+- Per-partition ordering (needed for idempotency)
+- Consumer group support (independent consumers for order processing, analytics, notifications)
+
+**Partitioning Key**
+
+Partition by `user_id` (or `reservation_id`). This ensures all events for a given reservation are processed in order by the same consumer. It also distributes load across partitions (high cardinality key).
+
+Do **not** partition by `item_id` — that would create a hot partition for a popular item, defeating the purpose.
+
+**Event Schema (order.created)**
+
+```json
+{
+  "event_id": "uuid",
+  "reservation_id": "uuid",
+  "user_id": "uuid",
+  "item_id": "uuid",
+  "drop_id": "uuid",
+  "idempotency_key": "uuid",
+  "psp_charge_id": "string",
+  "amount_cents": 7500,
+  "currency": "USD",
+  "created_at": "ISO8601",
+  "schema_version": "1"
+}
+```
+
+**Idempotency**
+
+Each reservation attempt generates a UUID idempotency key stored in Redis (`idempotency:user_id:drop_id`). This key is:
+1. Sent to the PSP as the idempotency key on the charge call
+2. Stored in Postgres with the order record
+3. Checked before any retry — if a record exists for this key, return the existing result without re-processing
+
+**Ordering Guarantee**
+
+Kafka guarantees ordering within a partition. Since we partition by `user_id`, all events for a user are ordered. Cross-user ordering is not required (and not guaranteed). This is the deliberate trade-off: FIFO waiting room positions are approximate at the per-second granularity; strict global FIFO across the entire order pipeline is not attempted.
+
+---
+
+### 2.5 Data Store Allocation
+
+| Data | Store | Rationale |
+|---|---|---|
+| Inventory counters | Redis Cluster | Atomic ops, sub-millisecond, horizontal sharding |
+| Reservation holds (TTL) | Redis (same cluster) | TTL is a native Redis primitive |
+| Waiting room queue | Redis Sorted Set | O(log N) insert/lookup; 10M entries fit in RAM |
+| Entry tokens / rate limit counters | Redis | Fast, ephemeral |
+| Orders (source of truth) | PostgreSQL (RDS Multi-AZ) | ACID, strong consistency, audit trail |
+| Payment records | PostgreSQL (same) | Foreign key to order; must be in same transaction |
+| Product catalog / event details | PostgreSQL (read replica) + CDN cache | Low write rate; cache heavy |
+| Idempotency key index | Redis (with TTL) + PostgreSQL | Redis for fast lookup; Postgres for durability |
+| Order events (pipeline) | Kafka | Replay, fan-out to consumers |
+| Analytics / reporting | ClickHouse | High-throughput inserts, fast aggregations |
+| Session / auth tokens | Redis | Fast lookup, TTL |
+
+**Why not DynamoDB / Cassandra for orders?**
+
+Orders require cross-table ACID transactions (order + payment in one commit). PostgreSQL handles this naturally. Cassandra's eventual consistency is not acceptable for order records. DynamoDB is an option but introduces another managed service; PostgreSQL is already in the stack.
+
+---
+
+### 2.6 Caching Strategy
+
+**CDN (CloudFront / Fastly)**
+- Event pages, catalog: 60-second TTL (acceptable staleness for browsing)
+- Inventory count display: 10-second TTL (visual only; not authoritative)
+- Waiting room page: no-cache (dynamic, real-time)
+- API responses for `/items`: 30-second TTL with `stale-while-revalidate`
+
+**Redis (Application Cache)**
+- Item details (name, price, description): 5-minute TTL, invalidated on update
+- User session / auth: 30-minute sliding TTL
+- Idempotency keys: 24-hour TTL
+- Rate limit counters: 1-minute sliding window
+
+**Local In-Process Cache**
+- Pre-loaded item metadata for active drops: refreshed every 30 seconds from Redis
+- Avoids a Redis round-trip on every reservation request for static drop metadata
+
+**Cache Invalidation**
+- Write-through on item updates: app writes to Postgres, then updates Redis cache, then emits a CDN purge request
+- For high-volume drops: pre-warm CDN cache 5 minutes before the drop opens (hit `/items/{id}` from a warmer service to populate edge nodes)
+
+---
+
+### 2.7 Pre-Warming vs. Autoscaling
+
+**Scheduled Drops (predictable)**
+
+30 minutes before a known drop:
+1. Kubernetes HPA is manually overridden via a pre-scale job: reservation service scaled to 3x normal pod count
+2. Redis Cluster is pre-seeded with inventory counter (`SET inventory:drop_id:item_id 50000`)
+3. CDN cache warmer runs against all catalog/event pages
+4. Database connection pools at their upper bounds, confirmed healthy
+5. Canary traffic routed to new pods to confirm they're ready
+6. PagerDuty alert silence window opened (expected high noise during drop; only real anomalies should page)
+
+**Unscheduled Spikes (viral/bot-driven)**
+
+The virtual waiting room acts as a natural buffer — it absorbs traffic before it reaches the reservation service. Autoscaling can respond within 2–3 minutes while the waiting room holds users.
+
+Autoscale signals (in priority order):
+1. **Kafka consumer lag** on the order pipeline (fastest signal — reflects backpressure before CPU rises)
+2. **Waiting room queue depth** (rising queue → scale out reservation service)
+3. **Request queue depth at API gateway** (500ms threshold)
+4. **CPU** (used as a floor check only, not a primary signal — CPU lags by 2–5 minutes)
+
+Kubernetes KEDA (event-driven autoscaler) enables scaling on Kafka lag directly, bypassing HPA's CPU limitation.
+
+---
+
+## 3. Scalability, Performance & Fault Tolerance
+
+### 3.1 Horizontal Scaling Model
+
+All services on the reservation path are **stateless**: no in-process state that isn't re-derivable from Redis or Kafka. This means any pod can handle any request; load balancers distribute freely.
+
+Pod types and their scale behavior:
+- **Reservation Service**: scales on Kafka lag + waiting room queue depth. 50–500 pods.
+- **Order Worker** (Kafka consumer): scales on `order.created` consumer lag. 10–100 pods.
+- **Waiting Room Service**: scales on concurrent WebSocket connections. 20–200 pods.
+- **Notification Service**: scales on `order.confirmed` Kafka lag. 5–50 pods.
+
+**Why CPU alone is too slow:**
+
+CPU is a trailing indicator. Under a sudden 250x spike, the CPU metric seen by the HPA controller is an average over the last 15–30 seconds (scrape interval + evaluation period). By the time CPU crosses the scale-out threshold, the system has already been saturated for 30+ seconds. Kafka lag, in contrast, starts rising within seconds of a traffic increase and is a direct proxy for "how much work is queued that we can't yet process."
+
+**Warm Capacity**
+
+For scheduled drops: reservation service is pre-scaled (see 2.7). For unscheduled: maintain a minimum of 2x normal pod count at all times during peak hours (e.g., 8 AM – midnight in each region). The cost is a fraction of the risk of a cold autoscale during a viral event.
+
+---
+
+### 3.2 Sharding and Partitioning
+
+**Inventory counters**: Sharded across Redis Cluster nodes. Additional counter-level sharding (N sub-counters per item) for extreme hot keys as described in 2.3.
+
+**Kafka partitions**: 64 partitions on `order.created`. Partitioned by `user_id`. Max throughput per partition at 1MB/s message rate; 64 partitions ≈ 64MB/s, well above what 50K orders/drop needs.
+
+**PostgreSQL**: The orders table is partitioned by `drop_id` (range partition by drop date). This isolates hot partitions per drop and allows dropping old partitions for archival. Each active drop's partition fits in the PG shared buffer; queries stay in-memory.
+
+**Single hot partition avoidance**: By partitioning Kafka on `user_id` (not `item_id`), a single popular item does not create a Kafka hot partition. Each user's events are distributed across the 64 partitions.
+
+---
+
+### 3.3 Backpressure and Load Shedding
+
+**What to reject first (priority order):**
+
+1. Unauthenticated requests to the reservation path → 401 immediately (no origin hit)
+2. Requests without a valid waiting room entry token → 429 with `Retry-After` and waiting room redirect
+3. Requests over per-user rate limit → 429 with `X-RateLimit-Reset` header
+4. Requests when inventory is 0 → immediate 410 Gone (from Redis, not DB)
+5. Non-critical read paths (analytics, recommendations) → 503 with graceful degradation message
+
+**Degradation tiers:**
+
+| Tier | Condition | Action |
+|---|---|---|
+| Normal | Queue lag < 10s | All features active |
+| Elevated | Queue lag 10–60s | Disable non-critical reads; increase waiting room hold time |
+| Critical | Queue lag > 60s | Stop issuing new entry tokens; waiting room only; disable inventory browsing |
+| Emergency | Reservation success rate < 50% | Kill switch: pause the drop; communicate via status page |
+
+**Graceful degradation messaging:** Users see "High demand — your place in line is held" rather than error pages. The waiting room position is preserved even if the backend is shedding load.
+
+---
+
+### 3.4 Retries, Backoff, and Jitter
+
+**Client-side (browser/mobile):**
+- Exponential backoff starting at 1s, max 30s, with ±20% jitter (full jitter algorithm)
+- Max 5 retries for transient errors (5xx, timeout); no retry on 4xx
+- Waiting room position is preserved across retries (token is re-validated, not re-queued)
+
+**Internal service-to-service:**
+- Reservation Service → Redis: 3 retries, 50ms base, 2x multiplier, 10% jitter
+- Reservation Service → PSP: 2 retries, 500ms base, no more (PSP has its own rate limits; aggressive retries make it worse)
+- Order Worker → PostgreSQL: 5 retries, 100ms base, 2x multiplier, capped at 5s
+
+**Preventing retry storms:**
+- All retry loops use full jitter (not equal jitter) to prevent synchronized retry waves
+- Circuit breakers (see 3.5) open before retry budgets are exhausted
+- Clients receive a `Retry-After` header with a server-computed backoff value during 429/503 responses
+
+---
+
+### 3.5 Circuit Breakers, Bulkheads, Timeouts
+
+**Circuit Breakers (using go-resilience or similar):**
+
+| Boundary | Threshold | Half-open probe |
+|---|---|---|
+| Reservation Service → Redis | 10 failures in 10s | 1 request every 5s |
+| Reservation Service → PSP | 5 timeouts in 30s | 1 request every 10s |
+| Order Worker → Postgres | 10 failures in 10s | 1 request every 5s |
+| API Gateway → Reservation Service | p99 > 2s for 20s | Gradual traffic shift |
+
+**Bulkheads (thread/goroutine pool isolation):**
+- PSP calls run in a separate goroutine pool (max 200 concurrent) — a PSP slowdown doesn't block reservation logic
+- Kafka producers have a separate connection pool from Redis clients
+- Read traffic (catalog, browsing) is handled by separate pods from the reservation path — a read overload cannot exhaust reservation service resources
+
+**Timeouts:**
+- API Gateway → Reservation Service: 1s hard timeout
+- Reservation Service → Redis: 100ms
+- Reservation Service → PSP: 5s (PSP's own SLA)
+- Order Worker → Postgres: 2s
+- All HTTP clients have a connect timeout (500ms) separate from the read timeout
+
+---
+
+### 3.6 Idempotency and Exactly-Once Guarantees
+
+**Idempotency key lifecycle:**
+
+```
+1. User clicks "Reserve" →
+2. Frontend generates idempotency_key = UUID (stored in localStorage) →
+3. Reservation Service checks Redis: has this idempotency_key been seen?
+   - Yes → return cached result (no processing)
+   - No → proceed →
+4. Redis DECR inventory (atomic) →
+5. Store idempotency_key in Redis (24h TTL) + pending state →
+6. Call PSP with idempotency_key as PSP idempotency header →
+7. PSP returns psp_charge_id →
+8. Publish order.created to Kafka (with idempotency_key) →
+9. Order Worker checks Postgres: does order with this idempotency_key exist?
+   - Yes → skip (Kafka at-least-once + idempotent consumer = exactly-once effect)
+   - No → INSERT order record →
+10. Update Redis hold → confirmed; update idempotency_key record → confirmed
+```
+
+**PSP idempotency:** Most major PSPs (Stripe, Braintree, Adyen) support idempotency keys on charge requests. We set the key to our internal `idempotency_key` UUID. If we retry after a timeout, the PSP returns the original charge result — no double charge.
+
+**Kafka consumer idempotency:** Order Worker uses Kafka's `isolation.level=read_committed` and checks for existing order by `idempotency_key` before inserting. The `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING` Postgres pattern handles the rare race condition between parallel consumers.
+
+---
+
+### 3.7 Partial Failure Handling
+
+| Failure Scenario | Detection | Recovery |
+|---|---|---|
+| Payment succeeded, order write failed | PSP returns charge_id; Kafka publish fails | Order Worker retries; idempotency key prevents re-charge; dead-letter queue for manual review if 5 retries fail |
+| Reservation TTL expired during payment | hold:reservation_id TTL fires in Redis | Inventory auto-released; PSP call aborted (timeout < TTL); user sent to waiting room |
+| Queue consumer crash mid-processing | Kafka offset not committed | Consumer group rebalance; event reprocessed (idempotency prevents duplicate order) |
+| PSP timeout, outcome unknown | No response within 5s | Store event in reconciliation queue; async PSP status check; if charge exists → create order; if no charge → release hold |
+| Redis node failure | Redis Cluster detects and elects new primary | < 30s failover; in-flight reservations during this window may fail (returned as 503, user retries) |
+| Database write failure | Postgres returns error | Order Worker retries with backoff; falls back to dead-letter topic after max retries; reconciliation job detects and alerts |
+
+**Reconciliation Job (runs every 5 minutes):**
+- Cross-checks: PSP charges (via PSP reporting API) vs. orders in Postgres vs. inventory decrements in Redis
+- Alerts on: charge with no order, order with no charge, inventory counter below zero, inventory counter mismatch with confirmed orders
+- Can auto-resolve: order with no Kafka event (re-publishes); hold with no payment (releases inventory)
+
+---
+
+### 3.8 Multi-Region and RPO/RTO
+
+**Active-Active for Reads, Active-Passive for Writes:**
+
+For the inventory decrement (the write that matters most), we use a **single write region per drop**. This avoids split-brain: two regions cannot both decrement the same counter and oversell.
+
+- Write region assignment: pre-configured per drop (e.g., item sold primarily in US → us-east-1 is write primary)
+- Other regions forward reservation writes to the write region (adds ~100ms cross-region latency but preserves correctness)
+- All regions serve reads from local Redis replicas and CDN
+
+**Failover:**
+- If the write region is unreachable: waiting room stops issuing entry tokens; existing token holders get a "high demand, please wait" message; automated failover promotes another region as write primary (using a distributed lock in a geo-replicated Redis or a small ZooKeeper cluster)
+- Target RTO: 5 minutes (automated) for region failure
+- Target RPO: 30 seconds (Postgres streaming replication lag to standby)
+
+**Data Replication:**
+- PostgreSQL: streaming replication to standby in another AZ (synchronous for the last WAL record before commit — RPO approaches 0 within a region); async replication to cross-region read replica
+- Redis: Redis Cluster with replicas in each AZ; cross-region replication via active-active Redis Enterprise or a custom sync job
+- Kafka: MirrorMaker 2 replicates topics cross-region (async; RPO ~5s for order events)
+
+**99.95% Availability:**
+- Each region is independently deployable; Multi-AZ within a region for all stateful services
+- Deployments use rolling updates with pod disruption budgets (never take down more than 10% of pods at once)
+- Dependency outages: waiting room remains up even if Redis is degraded (falls back to in-memory position tracking with reduced capacity); catalog reads served from CDN even if origin is down
+
+---
+
+## 4. Load Testing & Observability
+
+### 4.1 Load and Chaos Testing Plan
+
+**Three test profiles (see scripts/load_test.js for the spike profile):**
+
+**Spike Test** (most critical):
+- Ramp from 100 → 50,000 VUs in 30 seconds (mimics a drop opening)
+- Hold at 50,000 VUs for 5 minutes
+- Ramp down over 2 minutes
+- Assert: p99 < 500ms, zero oversell, error rate < 0.1%
+
+**Soak Test**:
+- 2,000 VUs (normal steady state) for 4 hours
+- Checks: memory leaks, goroutine leaks, Redis key expiry behavior, Kafka consumer lag drift
+
+**Stress Test**:
+- Ramp to 100,000 VUs (2x peak); find the breaking point
+- Identify which component fails first (expected: Redis connection pool at extreme load)
+- Verify graceful degradation at breaking point (waiting room, not 500 errors)
+
+**Dependency Failure Injection (Chaos):**
+
+| Scenario | Tool | Expected behavior |
+|---|---|---|
+| Redis node failure | Kill redis-server pod | Circuit breaker opens; 503 with retry |
+| PSP timeout (5s delay) | Chaos Mesh / Toxiproxy | Bulkhead isolates; orders queued; no timeout cascade |
+| Kafka partition leader reelection | Kafka CLI partition reassign | Consumer lag spike; catches up within 30s |
+| Postgres failover (Multi-AZ) | RDS failover API | 30–60s downtime; order writes fail; Kafka retains events; replayed on recovery |
+| Network partition between regions | Chaos Mesh | Write region isolated; waiting room holds users; no oversell |
+
+**Game Day Approach:**
+- Monthly game day before any major scheduled drop
+- Involve on-call engineers, SRE, and product manager
+- Run chaos tests against a production-like staging environment with realistic data volumes
+- Document findings in an incident retrospective format; feed back into runbook
+
+---
+
+### 4.2 Observability: Signals That Matter
+
+**Metrics (Prometheus + Grafana):**
+
+| Signal | Why it matters | Alert threshold |
+|---|---|---|
+| `reservation_success_rate` | Core health of the reservation path | < 99% for 60s |
+| `inventory_hold_count` | Active reservations; should not exceed inventory | > 50K for active drop |
+| `kafka_consumer_lag{topic="order.created"}` | Backpressure in the order pipeline | > 1000 messages for 60s |
+| `kafka_consumer_lag_age` | Oldest unprocessed message age | > 30s |
+| `redis_decr_errors_total` | Inventory decrement failures | > 10 in 60s |
+| `psp_timeout_rate` | PSP health | > 5% for 30s |
+| `waiting_room_queue_depth` | Load ahead of reservation service | > 500K |
+| `waiting_room_slot_rate` | Entry token issuance rate | Drops > 50% from baseline |
+| `error_budget_burn_rate` | 99.95% SLO consumption | > 10x burn for 5 min (fast burn) |
+
+**Logs (structured JSON → ClickHouse or CloudWatch Logs Insights):**
+
+Must-have log fields on every reservation request:
+```json
+{
+  "trace_id": "...",
+  "user_id": "...",
+  "reservation_id": "...",
+  "drop_id": "...",
+  "idempotency_key": "...",
+  "status": "success|sold_out|rate_limited|invalid_token",
+  "latency_ms": 143,
+  "redis_hit": true,
+  "inventory_remaining": 4231
+}
+```
+
+**Traces (OpenTelemetry → Jaeger or Tempo):**
+
+Instrument:
+- Waiting room enqueue + slot issuance
+- Reservation service: Redis DECR, PSP call, Kafka publish (each as a span)
+- Order Worker: Kafka consume, Postgres insert
+
+Under spike conditions, do not sample at 100% — use head-based sampling at 1%, with tail-based sampling (always sample errors and p99+ latency requests).
+
+---
+
+### 4.3 SLIs, SLOs, and Alert Design
+
+**SLIs:**
+- Reservation path availability: `successful_reservations / total_valid_reservation_attempts` (excludes rate-limited, sold-out, and invalid-token requests which are correct rejections)
+- p99 latency: 99th percentile of reservation request duration
+- Error budget: 99.95% availability = 0.05% error budget = 262 minutes/year
+
+**SLO Alerting:**
+- **Fast burn alert**: error budget burn rate > 14x for 5 minutes (this means the full 30-day budget will be consumed in 1 hour) → PagerDuty P1
+- **Slow burn alert**: error budget burn rate > 2x for 1 hour → PagerDuty P2 (can wait until morning)
+
+**Avoiding alert fatigue during an intentional spike:**
+- Pre-configure a "drop window" in the alerting system: for the 30 minutes around a scheduled drop, suppress all non-critical alerts
+- Only fire on: oversell detected, error rate > 5%, PSP circuit breaker open, inventory counter negative
+- Post-drop: compare actual error budget burn against the pre-drop budget projection; auto-create a postmortem task if burn exceeded plan
+
+---
+
+### 4.4 Real-Time Anomaly Detection
+
+**Oversell detection:**
+- Reconciliation job runs every 5 minutes: `confirmed_orders > inventory_total` → P0 alert, automatic hold on new reservations
+- Real-time: a Kafka Streams job consuming `order.created` events counts confirmed sales per item; if count exceeds `inventory_total`, it emits an `oversell.detected` event which triggers an immediate inventory lock
+
+**Duplicate charge detection:**
+- Order Worker checks for existing `psp_charge_id` in Postgres before inserting
+- Daily reconciliation against PSP reporting API: any charge_id in PSP that doesn't match a confirmed order → alert + automatic refund trigger
+
+**Stuck reservations:**
+- A TTL-watcher job scans Redis for hold keys older than 12 minutes (10-minute TTL + 2-minute grace) that haven't been released
+- These represent a code bug (hold not released on payment failure); alerts and auto-releases
+
+---
+
+### 4.5 Runbook: Live Incident During a Drop
+
+See [docs/RUNBOOK.md](RUNBOOK.md) for the full runbook.
+
+**Quick reference kill switches (available without code deployment):**
+
+| Kill Switch | Mechanism | Effect |
+|---|---|---|
+| Pause the drop | Set `drop:status` = `paused` in Redis | Waiting room stops issuing entry tokens; existing tokens rejected |
+| Stop reservation service | Scale to 0 pods (Kubernetes) | All reservations return 503; waiting room holds users |
+| Enable inventory floor | Set `drop:floor` = N in Redis | Reject reservations when remaining < N (hold back safety stock) |
+| Rate limit tighten | Update Kong rate limit config (no deploy) | Halve per-user and per-IP limits immediately |
+| PSP bypass mode | Feature flag `psp_bypass=true` | Queue payment for async processing; confirms reservation immediately (risk: payments may fail) |
+
+---
+
+## 5. Trade-off Analysis
+
+### 5.1 Fairness (FIFO Waiting Room) vs. Throughput
+
+**Chosen**: FIFO waiting room with approximate ordering (1-second granularity).
+
+**The trade-off**: True global FIFO across 10M concurrent users requires a strongly-consistent, totally-ordered queue. This is expensive: a linearizable queue backed by Paxos/Raft (like etcd) cannot handle 10M concurrent writes at sub-10ms latency. Redis sorted sets are single-leader but provide ~100K writes/sec — not enough for 10M simultaneous arrivals in a few seconds.
+
+**Resolution**: Within the first 1–2 seconds of a drop opening, 1–5M users hit the waiting room simultaneously. We accept that users who arrive within the same 500ms window are assigned a **random position within that window** (sorted set score = `arrival_timestamp_ms + random(0, 500)`). This is perceived as fair by users (you got there within the same half-second) and avoids a linearizability bottleneck.
+
+**Alternative rejected**: Lottery-based access (random selection from waiting users). This maximizes throughput but is perceived as deeply unfair by users who showed up early.
+
+### 5.2 Strong Consistency vs. Availability Under Partition
+
+**Chosen**: Strong consistency for inventory decrement; eventual consistency for inventory count displays.
+
+The **CAP theorem** forces a choice during network partitions. For the reservation write path, we choose **CP** (consistency over availability): if the write region is unreachable, reservations pause. We do not allow cross-region writes that could oversell.
+
+For read paths (inventory count displays, catalog), we choose **AP**: serve stale data from cache rather than returning errors. A user seeing "47 remaining" when it's actually 0 is acceptable; a user buying a ticket that doesn't exist is not.
+
+### 5.3 Synchronous vs. Asynchronous Confirmation
+
+**Chosen**: Synchronous reservation + payment confirmation; asynchronous order persistence and notifications.
+
+**Synchronous**: User receives a "you're confirmed" response before the HTTP connection closes. This requires the reservation (Redis DECR) and payment (PSP) to both complete synchronously. PSP calls add ~500ms–2s latency but are unavoidable for user experience.
+
+**Asynchronous**: Order Worker persists the confirmed order to Postgres asynchronously. User is confirmed before the DB write; if the DB write fails, the reconciliation job detects and repairs it. This is acceptable because the payment has succeeded and the reservation is confirmed in Redis.
+
+**Alternative**: Fully async (queue the order, confirm to user later). This maximizes throughput but requires a polling or push mechanism for the user to receive their confirmation. Acceptable for some use cases (airline tickets, event registrations with lead time) but not for flash sales where users expect immediate confirmation.
+
+### 5.4 Over-Provisioning vs. Autoscaling Lag
+
+**Chosen**: Hybrid — pre-warm for scheduled drops; maintain 2x steady-state baseline for unscheduled; autoscale as a secondary mechanism.
+
+Pure autoscaling has an inherent lag: 2–4 minutes from metric threshold to new pods serving traffic (metric scrape delay + HPA evaluation period + pod startup time + readiness probe time). During a 250x spike that lasts 5–15 minutes, this lag consumes a significant fraction of the incident window before capacity is restored.
+
+Pre-warming eliminates the lag for scheduled events. For unscheduled events, the virtual waiting room absorbs the initial surge while autoscaling completes — the waiting room is effectively a free buffer that buys time.
+
+The cost: running 2x baseline capacity during peak hours in each region. This is a deliberate cost decision: approximately 3x the compute cost during peak hours, but zero the risk of a viral event causing a cold-start failure.
+
+### 5.5 Build vs. Buy
+
+| Component | Decision | Rationale |
+|---|---|---|
+| Queue | Build on Kafka (already operated) | Low marginal cost; familiar ops model |
+| Waiting room | Build on Redis sorted set | Simple, fits our ops model; no vendor lock-in |
+| Bot protection | Buy (Cloudflare Turnstile or similar) | High adversarial sophistication; buy expertise |
+| Rate limiting | Buy (Kong plugin) | Standard, low-risk |
+| Circuit breakers | Build (go-resilience library) | Thin library; not a core vendor dependency |
+| Observability | Buy (Datadog or Grafana Cloud) | High value, complex to self-host |
+
+---
+
+## 6. Execution Plan
+
+### Phase 0 (v0) — Stabilize Current System (Weeks 1–2)
+
+**Goal**: Stop the bleeding without a full rebuild.
+
+Changes:
+- Add PgBouncer connection pooler in front of PostgreSQL
+- Add a Redis `DECR`-based inventory check in front of the DB write (doesn't fix the race condition, but reduces DB load by ~80%)
+- Add per-user rate limiting at the API gateway (Kong or Nginx)
+- Enable CloudFront for catalog and event pages with 30-second TTL
+
+**Validation**: Load test at 50K req/sec (10x normal). Confirm p99 < 2s; no connection pool exhaustion.
+
+**Risk**: Minimal code change; reversible. Redis DECR is not yet authoritative — still use DB as final arbiter.
+
+---
+
+### Phase 1 (v1) — Core Redesign (Weeks 3–8)
+
+**Goal**: Implement the atomic inventory system, async order pipeline, and virtual waiting room.
+
+Changes:
+- **Atomic inventory**: Replace DB-based inventory check with Redis Lua DECR as the authoritative counter; DB becomes a record of confirmed orders only
+- **Virtual waiting room**: Deploy waiting room service; integrate entry token validation at API gateway
+- **Async order pipeline**: Deploy Kafka producer in Reservation Service; deploy Order Worker consuming `order.created`; Postgres write moves to Order Worker
+- **Idempotency**: Add idempotency key generation and validation throughout the reservation-to-payment path
+- **Observability**: Deploy Prometheus + Grafana with the signal set from Section 4; add OpenTelemetry instrumentation
+
+**Validation**:
+- Shadow traffic: run v1 in parallel with v0 for 1 week; compare reservation outcomes
+- Load test at 200K req/sec (spike profile); assert zero oversell, zero double-charge
+- Chaos test: kill Redis node during load test; confirm circuit breaker and 503 behavior
+- Canary: route 5% of live traffic to v1 for 48 hours before the next drop
+
+**Risk**: The cut-over from DB-authoritative to Redis-authoritative inventory is the highest-risk step. Mitigation: run a reconciliation job that cross-checks Redis vs. DB during the shadow period; don't cut over until they match consistently.
+
+---
+
+### Phase 2 (v2) — Scale and Resilience (Weeks 9–16)
+
+**Goal**: Multi-region, full autoscaling, advanced observability, and game day validation.
+
+Changes:
+- **Multi-region deployment**: Deploy reservation stack in eu-west-1 and ap-south-1; configure write-region routing per drop
+- **KEDA autoscaling**: Replace HPA with KEDA scaling on Kafka consumer lag
+- **Counter sharding**: Implement N-shard inventory counter for hot items
+- **Chaos testing program**: Monthly game day; Toxiproxy for PSP failure injection; Chaos Mesh for infrastructure failure
+- **SLO alerting**: Configure error budget burn rate alerts; create drop-window alert suppression
+- **Runbook automation**: Kill switches reachable via ops dashboard (no SSH required)
+
+**Validation**:
+- Full game day 2 weeks before next major scheduled drop
+- Disaster recovery drill: simulate write-region failure; confirm RTO < 5 minutes
+- Load test at 500K req/sec with cross-region traffic distribution
+- SLO review: confirm 99.95% over trailing 30 days
+
+---
+
+### Rollback Strategy
+
+Each phase is designed to be reversible:
+- **v0 → rollback**: Remove PgBouncer / rate limiting (config change, no deploy)
+- **v1 → rollback**: Feature flag `USE_REDIS_INVENTORY=false` falls back to DB-based reservation; Kafka consumers drain gracefully
+- **v2 → rollback**: Disable KEDA; fall back to HPA; remove cross-region routing (single region only)
+
+All rollbacks are executable without a code deployment using feature flags and config changes.

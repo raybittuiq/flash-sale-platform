@@ -1,0 +1,92 @@
+flowchart TB
+    %% ─── External Users ───
+    subgraph USERS["👥 Users (up to 10M)"]
+        U1[Browser / Mobile]
+    end
+
+    %% ─── Edge Layer ───
+    subgraph EDGE["Edge Layer"]
+        CDN["CDN / Edge Cache\n(CloudFront / Fastly)\n• Catalog & event pages (60s TTL)\n• Inventory count (10s TTL)\n• Bot protection (Turnstile)"]
+        WR["Virtual Waiting Room\n• Redis Sorted Set (10M slots)\n• Issues signed entry tokens (JWT)\n• Meters flow to reservation"]
+    end
+
+    %% ─── API Gateway ───
+    GW["API Gateway\n(Kong)\n• Rate limiting per-IP / per-user\n• Entry token validation\n• TLS termination"]
+
+    %% ─── Core Services ───
+    subgraph SERVICES["Application Services (Stateless, Kubernetes)"]
+        RS["Reservation Service\n• Calls Redis Lua DECR\n• Idempotency key check\n• Calls PSP\n• Publishes to Kafka"]
+        OW["Order Worker\n(Kafka Consumer)\n• Idempotent insert to Postgres\n• Sends confirmation event"]
+        NS["Notification Service\n• Email / SMS via SendGrid"]
+        RECON["Reconciliation Job\n(Cron, every 5 min)\n• Redis ↔ Postgres ↔ PSP cross-check\n• Auto-heal & alert on drift"]
+    end
+
+    %% ─── Data Stores ───
+    subgraph STORES["Data Stores"]
+        REDIS["Redis Cluster\n• Inventory counters (DECR Lua)\n• TTL-based holds\n• Waiting room sorted set\n• Idempotency keys\n• Rate limit counters\n• Session tokens"]
+        PG["PostgreSQL\n(RDS Multi-AZ)\n• Orders (source of truth)\n• Payment records\n• Partitioned by drop_id"]
+        KAFKA["Kafka\n• order.created\n• order.confirmed\n• hold.released\n64 partitions, keyed by user_id"]
+        CH["ClickHouse\n• Analytics\n• Funnel metrics\n• Error logs"]
+    end
+
+    %% ─── External ───
+    PSP["PSP\n(Stripe / Braintree)\n• Rate-limited\n• Idempotency key\n• Async status check"]
+
+    %% ─── Observability ───
+    subgraph OBS["Observability"]
+        PROM["Prometheus + Grafana\n• Reservation success rate\n• Kafka consumer lag\n• Queue depth & age\n• Error budget burn"]
+        OTEL["OpenTelemetry → Jaeger\n• Distributed traces\n• Tail-based sampling"]
+    end
+
+    %% ─── Failure Boundaries ───
+    subgraph FAILBOUND["Failure Boundaries"]
+        CB1["Circuit Breaker\nRS → Redis"]
+        CB2["Circuit Breaker\nRS → PSP"]
+        CB3["Circuit Breaker\nOW → Postgres"]
+        DLQ["Dead Letter Topic\n• Failed order events\n• Manual review / replay"]
+    end
+
+    %% ─── Flow ───
+    U1 -->|"All traffic"| CDN
+    CDN -->|"Static / cached"| U1
+    CDN -->|"Dynamic requests"| WR
+    WR <-->|"Position management"| REDIS
+    WR -->|"Entry token (JWT)"| GW
+    GW -->|"Validated token\n+ rate check"| RS
+    RS <-->|CB1| REDIS
+    RS -->|"PSP charge call\n+ idempotency key"| CB2
+    CB2 --> PSP
+    PSP -->|"charge_id"| RS
+    RS -->|"order.created event"| KAFKA
+    KAFKA -->|"consume"| OW
+    OW <-->|CB3| PG
+    OW -->|"order.confirmed event"| KAFKA
+    KAFKA --> NS
+    NS -->|"Email / SMS"| U1
+    RECON <--> REDIS
+    RECON <--> PG
+    RECON <--> PSP
+    OW -->|"on max retries"| DLQ
+    RS -.->|"metrics / traces"| PROM
+    RS -.->|"metrics / traces"| OTEL
+    OW -.->|"metrics / traces"| PROM
+    WR -.->|"metrics / traces"| PROM
+    PG -->|"replication"| CH
+    KAFKA -->|"stream"| CH
+
+    %% ─── Styling ───
+    classDef edge fill:#1a365d,color:#e2e8f0,stroke:#2b6cb0
+    classDef service fill:#1a4731,color:#c6f6d5,stroke:#276749
+    classDef store fill:#3c1a1a,color:#fed7d7,stroke:#9b2c2c
+    classDef ext fill:#3c2a1a,color:#fbd38d,stroke:#975a16
+    classDef obs fill:#1a2a3c,color:#bee3f8,stroke:#2c5282
+    classDef fault fill:#2d1a3c,color:#e9d8fd,stroke:#6b46c1
+    classDef users fill:#1a1a2e,color:#e2e8f0,stroke:#4a5568
+
+    class CDN,WR edge
+    class RS,OW,NS,RECON service
+    class REDIS,PG,KAFKA,CH store
+    class PSP ext
+    class PROM,OTEL obs
+    class CB1,CB2,CB3,DLQ fault
+    class U1 users

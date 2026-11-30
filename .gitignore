@@ -1,34 +1,43 @@
-# If you prefer the allow list template instead of the deny list, see community template:
-# https://github.com/github/gitignore/blob/main/community/Golang/Go.AllowList.gitignore
-#
-# Binaries for programs and plugins
-*.exe
-*.exe~
-*.dll
-*.so
-*.dylib
-
-# Test binary, built with `go test -c`
-*.test
-
-# Code coverage profiles and other test artifacts
-*.out
-coverage.html
-coverage.txt
-coverage.xml
-*.coverprofile
-profile.cov
-
-# Dependency directories (remove the comment below to include it)
-# vendor/
-
-# Go workspace file
-go.work
-go.work.sum
-
-# env file
+# Environment / secrets — NEVER commit these
 .env
+.env.local
+*.pem
+*.key
+*.crt
+*.p12
+secrets/
 
-# Editor/IDE
-# .idea/
-# .vscode/
+# Go build artifacts
+bin/
+dist/
+*.exe
+
+# Go test artifacts
+*.test
+*.out
+coverage.txt
+
+# Terraform state — manage via remote backend (S3 + DynamoDB)
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+.terraform/
+.terraform.lock.hcl
+terraform.tfvars  # contains environment-specific values; use backend config instead
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# k6 results
+results/
+*.csv
+
+# Build cache
+.cache/

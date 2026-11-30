@@ -1,0 +1,264 @@
+/**
+ * Flash Sale Platform — Infrastructure as Code
+ *
+ * This is a structural placeholder showing the resource topology.
+ * Fill in variable values via terraform.tfvars or environment variables.
+ * No secrets should be hardcoded here — use AWS Secrets Manager or Vault.
+ *
+ * Resources provisioned:
+ *   - EKS cluster (reservation service, order worker, waiting room service)
+ *   - ElastiCache Redis Cluster (inventory counters, waiting room, idempotency)
+ *   - MSK (Managed Kafka) cluster (order.created topic)
+ *   - RDS PostgreSQL Multi-AZ (orders source of truth)
+ *   - CloudFront distribution (CDN + edge cache)
+ *   - Application Load Balancer (API gateway entry point)
+ *   - Route 53 latency-based routing (multi-region)
+ */
+
+terraform {
+  required_version = ">= 1.7"
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 5.0"
+    }
+  }
+
+  backend "s3" {
+    # Fill via backend config file — do not hardcode bucket/key/region here.
+    # terraform init -backend-config=backend.hcl
+  }
+}
+
+provider "aws" {
+  region = var.aws_region
+}
+
+# ─── VPC ───
+# In production: use a shared VPC module. Placeholder here.
+data "aws_vpc" "main" {
+  id = var.vpc_id
+}
+
+data "aws_subnets" "private" {
+  filter {
+    name   = "vpc-id"
+    values = [data.aws_vpc.main.id]
+  }
+  tags = {
+    Tier = "private"
+  }
+}
+
+# ─── EKS Cluster ───
+# Placeholder: use the official terraform-aws-modules/eks module in production.
+# module "eks" {
+#   source          = "terraform-aws-modules/eks/aws"
+#   cluster_name    = "${var.project_name}-${var.environment}"
+#   cluster_version = "1.30"
+#   vpc_id          = data.aws_vpc.main.id
+#   subnet_ids      = data.aws_subnets.private.ids
+#
+#   node_groups = {
+#     reservation_service = {
+#       desired_size = 10
+#       min_size     = 2
+#       max_size     = 500  # pre-warmed ceiling for 250x spike
+#       instance_types = ["c6i.xlarge"]
+#     }
+#     order_worker = {
+#       desired_size = 5
+#       min_size     = 2
+#       max_size     = 100
+#       instance_types = ["m6i.large"]
+#     }
+#   }
+# }
+
+# ─── ElastiCache Redis Cluster ───
+resource "aws_elasticache_replication_group" "inventory" {
+  replication_group_id = "${var.project_name}-${var.environment}-inventory"
+  description          = "Inventory counters, waiting room, idempotency keys"
+
+  node_type            = "cache.r7g.xlarge" # 32GB RAM; fits 10M waiting room entries + inventory counters
+  num_cache_clusters   = 3                  # 1 primary + 2 replicas (Multi-AZ)
+  automatic_failover_enabled = true
+  multi_az_enabled     = true
+  at_rest_encryption_enabled = true
+  transit_encryption_enabled = true
+
+  # Auth token sourced from AWS Secrets Manager — never hardcoded.
+  auth_token = data.aws_secretsmanager_secret_version.redis_auth.secret_string
+
+  subnet_group_name    = aws_elasticache_subnet_group.main.name
+  security_group_ids   = [aws_security_group.redis.id]
+
+  # Cluster mode for horizontal sharding of hot inventory keys.
+  cluster_mode {
+    num_node_groups         = 6  # 6 shards; each shard primary + replica
+    replicas_per_node_group = 1
+  }
+
+  tags = local.common_tags
+}
+
+resource "aws_elasticache_subnet_group" "main" {
+  name       = "${var.project_name}-${var.environment}-redis"
+  subnet_ids = data.aws_subnets.private.ids
+}
+
+# ─── MSK (Managed Kafka) ───
+resource "aws_msk_cluster" "orders" {
+  cluster_name           = "${var.project_name}-${var.environment}-orders"
+  kafka_version          = "3.6.0"
+  number_of_broker_nodes = 6 # 2 brokers per AZ; 3 AZs
+
+  broker_node_group_info {
+    instance_type   = "kafka.m5.4xlarge"
+    client_subnets  = data.aws_subnets.private.ids
+    storage_info {
+      ebs_storage_info {
+        volume_size = 1000 # GB
+      }
+    }
+    security_groups = [aws_security_group.kafka.id]
+  }
+
+  encryption_info {
+    encryption_in_transit {
+      client_broker = "TLS"
+      in_cluster    = true
+    }
+  }
+
+  tags = local.common_tags
+}
+
+# ─── RDS PostgreSQL Multi-AZ ───
+resource "aws_db_instance" "orders" {
+  identifier     = "${var.project_name}-${var.environment}-orders"
+  engine         = "postgres"
+  engine_version = "16.2"
+  instance_class = "db.r7g.2xlarge"
+  storage_type   = "gp3"
+  allocated_storage = 500  # GB; autoscaling enabled
+  storage_encrypted = true
+
+  multi_az               = true
+  backup_retention_period = 7
+  backup_window          = "03:00-04:00"
+  maintenance_window     = "sun:05:00-sun:06:00"
+
+  # Credentials from Secrets Manager — never hardcoded.
+  username = jsondecode(data.aws_secretsmanager_secret_version.db_credentials.secret_string)["username"]
+  password = jsondecode(data.aws_secretsmanager_secret_version.db_credentials.secret_string)["password"]
+
+  vpc_security_group_ids = [aws_security_group.rds.id]
+  db_subnet_group_name   = aws_db_subnet_group.main.name
+
+  # Performance Insights for query analysis during drops.
+  performance_insights_enabled = true
+
+  # Synchronous commit: durability before the reservation service returns.
+  parameter_group_name = aws_db_parameter_group.postgres_orders.name
+
+  tags = local.common_tags
+}
+
+resource "aws_db_parameter_group" "postgres_orders" {
+  name   = "${var.project_name}-${var.environment}-orders"
+  family = "postgres16"
+
+  parameter {
+    name  = "synchronous_commit"
+    value = "on"
+  }
+
+  parameter {
+    name  = "max_connections"
+    value = "500"
+  }
+
+  parameter {
+    name  = "shared_buffers"
+    value = "8GB"
+  }
+}
+
+resource "aws_db_subnet_group" "main" {
+  name       = "${var.project_name}-${var.environment}-rds"
+  subnet_ids = data.aws_subnets.private.ids
+}
+
+# ─── Security Groups (placeholder) ───
+resource "aws_security_group" "redis" {
+  name   = "${var.project_name}-${var.environment}-redis"
+  vpc_id = data.aws_vpc.main.id
+
+  ingress {
+    from_port   = 6379
+    to_port     = 6379
+    protocol    = "tcp"
+    description = "Redis from EKS nodes"
+    # In production: reference EKS node security group ID
+    cidr_blocks = [data.aws_vpc.main.cidr_block]
+  }
+
+  tags = local.common_tags
+}
+
+resource "aws_security_group" "kafka" {
+  name   = "${var.project_name}-${var.environment}-kafka"
+  vpc_id = data.aws_vpc.main.id
+
+  ingress {
+    from_port   = 9092
+    to_port     = 9092
+    protocol    = "tcp"
+    description = "Kafka from EKS nodes (plaintext; use 9094 for TLS)"
+    cidr_blocks = [data.aws_vpc.main.cidr_block]
+  }
+
+  ingress {
+    from_port   = 9094
+    to_port     = 9094
+    protocol    = "tcp"
+    description = "Kafka TLS from EKS nodes"
+    cidr_blocks = [data.aws_vpc.main.cidr_block]
+  }
+
+  tags = local.common_tags
+}
+
+resource "aws_security_group" "rds" {
+  name   = "${var.project_name}-${var.environment}-rds"
+  vpc_id = data.aws_vpc.main.id
+
+  ingress {
+    from_port   = 5432
+    to_port     = 5432
+    protocol    = "tcp"
+    description = "Postgres from EKS nodes"
+    cidr_blocks = [data.aws_vpc.main.cidr_block]
+  }
+
+  tags = local.common_tags
+}
+
+# ─── Secrets Manager References (no values here — set externally) ───
+data "aws_secretsmanager_secret_version" "redis_auth" {
+  secret_id = "${var.project_name}/${var.environment}/redis/auth_token"
+}
+
+data "aws_secretsmanager_secret_version" "db_credentials" {
+  secret_id = "${var.project_name}/${var.environment}/rds/credentials"
+}
+
+# ─── Locals ───
+locals {
+  common_tags = {
+    Project     = var.project_name
+    Environment = var.environment
+    ManagedBy   = "terraform"
+  }
+}

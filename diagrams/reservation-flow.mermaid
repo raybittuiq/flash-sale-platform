@@ -1,0 +1,55 @@
+stateDiagram-v2
+    [*] --> WaitingRoom : User requests access
+
+    WaitingRoom --> RateLimited : Per-user limit exceeded
+    WaitingRoom --> TokenIssued : Slot available → entry token issued
+
+    RateLimited --> [*] : 429 response
+
+    TokenIssued --> IdempotencyCheck : User submits reservation
+    
+    IdempotencyCheck --> ReturnCached : key exists in Redis
+    IdempotencyCheck --> InventoryDecrement : key is new
+
+    ReturnCached --> [*] : Return previous result (no recharge)
+
+    InventoryDecrement --> SoldOut : Redis counter == 0
+    InventoryDecrement --> HoldCreated : Redis DECR succeeded (atomic)
+
+    SoldOut --> [*] : 410 Gone
+
+    HoldCreated --> PaymentPending : Hold TTL started (10 min)
+
+    PaymentPending --> PaymentFailed : PSP error / timeout
+    PaymentPending --> PaymentConfirmed : PSP returns charge_id
+
+    PaymentFailed --> HoldReleased_Fail : INCR inventory (undo decrement)
+    HoldReleased_Fail --> [*] : 402 / 500 to user; retry eligible
+
+    PaymentConfirmed --> EventPublished : Kafka order.created published
+    EventPublished --> OrderPersisted : Order Worker inserts to Postgres
+    EventPublished --> HoldExpired : hold TTL fires before Order Worker writes
+
+    HoldExpired --> InventoryReleased : INCR inventory
+    InventoryReleased --> Reconciliation : Reconciliation job detects orphan charge
+    Reconciliation --> OrderPersisted : Re-publish order.created event
+
+    OrderPersisted --> Confirmed : User notified (email/SMS)
+    Confirmed --> [*] : Terminal success state
+
+    note right of HoldCreated
+        Redis Lua script (atomic):
+        GET counter → if > 0 → DECR
+        SETEX hold:reservation_id TTL user_id
+    end note
+
+    note right of PaymentConfirmed
+        PSP call uses idempotency_key
+        → safe to retry on timeout
+    end note
+
+    note right of Reconciliation
+        Runs every 5 min
+        Detects charge_id with no order
+        Auto-replays event
+    end note

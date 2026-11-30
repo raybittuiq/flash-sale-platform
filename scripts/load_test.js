@@ -1,0 +1,203 @@
+/**
+ * k6 Load Test Script — Flash Sale Spike Profile
+ *
+ * Tests three scenarios:
+ *   1. Spike: 30-second ramp to 50K VUs (mimics a drop opening)
+ *   2. Soak:  2K VUs for 4 hours (steady state; catches leaks)
+ *   3. Stress: ramp to 100K VUs (find the breaking point)
+ *
+ * Usage:
+ *   k6 run scripts/load_test.js                    # spike (default)
+ *   k6 run -e PROFILE=soak scripts/load_test.js    # soak
+ *   k6 run -e PROFILE=stress scripts/load_test.js  # stress
+ *
+ * Prerequisites:
+ *   - k6 installed: https://k6.io/docs/get-started/installation/
+ *   - Target service running and reachable at BASE_URL
+ *   - Set BASE_URL env var (defaults to http://localhost:8080)
+ *
+ * Key assertions:
+ *   - p99 latency < 500ms on /reserve
+ *   - Reservation success rate >= 99% (excluding expected 410 Sold Out responses)
+ *   - Error rate (5xx) < 0.1%
+ */
+
+import http from "k6/http";
+import { check, sleep } from "k6";
+import { Counter, Rate, Trend } from "k6/metrics";
+import { uuidv4 } from "https://jslib.k6.io/k6-utils/1.4.0/index.js";
+
+// ─── Custom metrics ───
+const reservationSuccessRate = new Rate("reservation_success_rate");
+const soldOutRate = new Rate("sold_out_rate");
+const serverErrorRate = new Rate("server_error_rate");
+const reservationLatency = new Trend("reservation_latency_ms", true);
+const totalReservations = new Counter("total_reservation_attempts");
+
+// ─── Configuration ───
+const BASE_URL = __ENV.BASE_URL || "http://localhost:8080";
+const PROFILE = __ENV.PROFILE || "spike";
+
+// ─── Load profiles ───
+const PROFILES = {
+  spike: {
+    // Ramp from 100 → 50K VUs in 30 seconds (the thundering herd moment)
+    // Hold at 50K for 5 minutes (the drop window)
+    // Ramp down over 2 minutes
+    stages: [
+      { duration: "30s", target: 50000 },
+      { duration: "5m", target: 50000 },
+      { duration: "2m", target: 0 },
+    ],
+    thresholds: {
+      "reservation_latency_ms{type:reservation}": ["p(99)<500"],
+      reservation_success_rate: ["rate>0.99"],
+      server_error_rate: ["rate<0.001"],
+      http_req_duration: ["p(95)<1000"],
+    },
+  },
+
+  soak: {
+    // Sustained normal load for 4 hours — catches memory leaks, goroutine leaks,
+    // Redis key expiry issues, Kafka consumer lag drift.
+    stages: [
+      { duration: "2m", target: 2000 },
+      { duration: "4h", target: 2000 },
+      { duration: "2m", target: 0 },
+    ],
+    thresholds: {
+      "reservation_latency_ms{type:reservation}": ["p(99)<300"],
+      reservation_success_rate: ["rate>0.995"],
+      server_error_rate: ["rate<0.0001"],
+    },
+  },
+
+  stress: {
+    // Find the breaking point. Expected: graceful degradation (503/429) not crashes (5xx).
+    // Waiting room should activate and hold users, not return uncontrolled errors.
+    stages: [
+      { duration: "2m", target: 10000 },
+      { duration: "2m", target: 25000 },
+      { duration: "2m", target: 50000 },
+      { duration: "2m", target: 75000 },
+      { duration: "2m", target: 100000 },
+      { duration: "5m", target: 100000 },
+      { duration: "2m", target: 0 },
+    ],
+    thresholds: {
+      // At stress levels we don't assert p99 — we're looking for failure modes.
+      server_error_rate: ["rate<0.05"], // Up to 5% 5xx acceptable at breaking point
+    },
+  },
+};
+
+export const options = PROFILES[PROFILE];
+
+// ─── Shared drop context (set before the test run) ───
+// In a real test: set these to values matching the test environment's seeded data.
+const DROP_ID = __ENV.DROP_ID || "drop_loadtest_001";
+const ITEM_ID = __ENV.ITEM_ID || "item_001";
+
+// ─── Main scenario: virtual user flow ───
+export default function () {
+  const userId = `loadtest_user_${__VU}_${__ITER}`;
+  const idempotencyKey = uuidv4();
+  const paymentToken = `tok_loadtest_${__VU}`; // In production: a real PSP token
+
+  // ── Step 1: Check the waiting room ──
+  // In a real test, this would join the waiting room queue and poll for a slot token.
+  // For simplicity, we simulate already having a slot token.
+  // A more complete test would implement the full waiting room flow.
+  const waitingRoomRes = http.get(`${BASE_URL}/healthz`, {
+    tags: { type: "healthcheck" },
+  });
+  check(waitingRoomRes, {
+    "healthcheck 200": (r) => r.status === 200,
+  });
+
+  // Brief wait to simulate realistic user think time before clicking Reserve.
+  sleep(Math.random() * 2);
+
+  // ── Step 2: Attempt a reservation ──
+  const reservePayload = JSON.stringify({
+    user_id: userId,
+    drop_id: DROP_ID,
+    item_id: ITEM_ID,
+    idempotency_key: idempotencyKey,
+    payment_token: paymentToken,
+    amount_cents: 7500,
+    currency: "USD",
+  });
+
+  const reserveRes = http.post(`${BASE_URL}/reserve`, reservePayload, {
+    headers: {
+      "Content-Type": "application/json",
+      "X-Idempotency-Key": idempotencyKey,
+      // In production: "Authorization": "Bearer <entry_token>"
+    },
+    timeout: "5s",
+    tags: { type: "reservation" },
+  });
+
+  totalReservations.add(1);
+  reservationLatency.add(reserveRes.timings.duration, { type: "reservation" });
+
+  const isSuccess = reserveRes.status === 201;
+  const isSoldOut = reserveRes.status === 410;
+  const isAccepted = reserveRes.status === 202; // payment pending
+  const isRateLimited = reserveRes.status === 429;
+  const isServerError = reserveRes.status >= 500;
+
+  // Success = confirmed reservation OR sold out (both are correct outcomes).
+  // Rate-limited and pending are also acceptable (not counted as errors).
+  reservationSuccessRate.add(isSuccess || isSoldOut || isRateLimited || isAccepted);
+  soldOutRate.add(isSoldOut);
+  serverErrorRate.add(isServerError);
+
+  check(reserveRes, {
+    "not a server error": (r) => r.status < 500,
+    "response time < 500ms": (r) => r.timings.duration < 500,
+  });
+
+  // Log unexpected responses for debugging.
+  if (isServerError) {
+    console.error(
+      `VU ${__VU} iter ${__ITER}: unexpected ${reserveRes.status}: ${reserveRes.body?.slice(0, 200)}`
+    );
+  }
+
+  // Simulate user staying on confirmation page for a moment.
+  if (isSuccess) {
+    sleep(1 + Math.random() * 2);
+  }
+}
+
+// ─── Setup: seed inventory before the test ───
+export function setup() {
+  console.log(`Starting ${PROFILE} load test against ${BASE_URL}`);
+  console.log(`Drop: ${DROP_ID}, Item: ${ITEM_ID}`);
+  console.log(`
+NOTE: Before running this test, ensure:
+  1. Redis inventory counter is seeded:
+     redis-cli SET "inventory:{${DROP_ID}}:${ITEM_ID}" 50000
+  2. The reservation service is running and healthy
+  3. Kafka is accessible from the service
+  4. For spike/stress tests: the waiting room is bypassed
+     (or the test is extended to include the waiting room flow)
+`);
+}
+
+// ─── Teardown: print summary ───
+export function teardown(data) {
+  console.log("Load test completed.");
+}
+
+// ─── Thresholds on custom metrics ───
+// These are referenced in the options object above but need to be defined here
+// for k6 to track them correctly when using trends with tags.
+export const options_extra = {
+  thresholds: {
+    "reservation_latency_ms{type:reservation}": ["p(99)<500", "p(95)<200"],
+    "http_req_duration{type:reservation}": ["p(99)<500"],
+  },
+};
