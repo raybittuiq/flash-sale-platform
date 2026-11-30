@@ -1,0 +1,139 @@
+# HLD Architecture Diagram — Walkthrough
+
+The diagram source is in [hld.mermaid](hld.mermaid). Render it at [mermaid.live](https://mermaid.live) or any Mermaid-compatible viewer (GitHub renders Mermaid natively in Markdown).
+
+---
+
+## Layer-by-Layer Walkthrough
+
+### 1. Users (10M concurrent)
+
+All 10M users hit the same entry point: the CDN. No request goes directly to any application service. The CDN is the first line of defense for read traffic and bot screening.
+
+---
+
+### 2. Edge Layer
+
+**CDN / Edge Cache (CloudFront or Fastly)**
+
+- Serves all static content and catalog pages from cache (60-second TTL)
+- Serves the inventory count display ("X remaining") from cache (10-second TTL) — this is the deliberate freshness trade-off for scalability
+- Applies bot protection (Cloudflare Turnstile or similar proof-of-work challenge) before allowing access to the waiting room
+- Approximately 95% of all requests terminate here (cache hits) — none of that traffic reaches the application tier
+
+**Virtual Waiting Room**
+
+- When a drop opens, users are queued in a Redis Sorted Set (member = user_id/session_id, score = arrival_timestamp_ms + jitter)
+- The waiting room service periodically reads the next N members from the sorted set and issues them a **signed entry token** (JWT, 5-minute TTL, bound to user_id + device fingerprint)
+- N is calculated from the current reservation service capacity (derived from Kafka consumer lag and queue depth metrics)
+- Users who don't yet have an entry token see their position in the queue and a live progress indicator
+- This converts an uncontrolled stampede into a metered, ordered flow
+
+---
+
+### 3. API Gateway (Kong)
+
+- Validates the entry token (JWT signature + expiry + binding) — no origin hit for invalid tokens
+- Applies per-IP and per-user rate limits (implemented via Redis counters in Kong)
+- Terminates TLS; handles request routing
+- The rate limit configuration is externally adjustable without a code deployment (kill switch capability)
+
+---
+
+### 4. Reservation Service (Stateless, Kubernetes Pods)
+
+This is the hot path. Its design is optimized for sub-100ms latency per operation:
+
+1. **Idempotency check**: Does a Redis key exist for this `idempotency_key`? If yes, return cached result immediately (no processing, no charge)
+2. **Inventory decrement**: Execute Redis Lua script — atomically checks counter > 0, decrements it, creates a TTL-based hold record. This is the single atomic operation that prevents overselling.
+3. **PSP call**: Charge the user via the external payment provider. The idempotency key is passed to the PSP — if this call times out and we retry, the PSP returns the original charge result (no double-charge).
+4. **Kafka publish**: Emit `order.created` event to Kafka. The reservation service's work is done here — it returns "confirmed" to the user.
+
+**Circuit breakers** sit between the Reservation Service and both Redis (CB1) and the PSP (CB2). If either dependency degrades, the circuit breaker opens and returns a fast failure rather than cascading timeouts.
+
+---
+
+### 5. Data Stores
+
+**Redis Cluster** — the speed layer. Handles everything that needs to be sub-millisecond:
+- Inventory counters (the authoritative source during a drop)
+- TTL-based reservation holds (auto-expire returns inventory to pool)
+- Waiting room sorted set (10M entries fit in ~640MB RAM)
+- Idempotency key index
+- Rate limit counters, session tokens
+
+**Kafka** — the durability and fan-out layer. `order.created` events are durable, replayable, and consumed independently by multiple services:
+- Order Worker (order persistence)
+- Notification Service (email/SMS)
+- Analytics pipeline (ClickHouse)
+- Partitioned by `user_id` (64 partitions) — not by `item_id`, to avoid hot partitions on popular items
+
+**PostgreSQL (RDS Multi-AZ)** — source of truth for completed orders:
+- Written by the Order Worker (not the Reservation Service — this keeps the hot path out of the DB)
+- Partitioned by `drop_id` for query performance and archival
+- Multi-AZ within a region; async replication to cross-region read replica
+
+**ClickHouse** — analytics store:
+- Receives data from Postgres (via replication) and Kafka (via a consumer)
+- Used for funnel analysis, error rate dashboards, reconciliation reports
+- Already in the stack at SquadStack
+
+---
+
+### 6. Order Worker (Kafka Consumer)
+
+- Consumes `order.created` events from Kafka
+- Checks Postgres for existing order by idempotency_key (`INSERT ... ON CONFLICT DO NOTHING`)
+- Writes the confirmed order to Postgres
+- Publishes `order.confirmed` event back to Kafka (consumed by Notification Service)
+- On max retries: publishes to Dead Letter Topic for manual review
+
+**Circuit breaker (CB3)** protects against Postgres unavailability — the Order Worker will retry with backoff and not cascade into a Kafka consumer crash.
+
+---
+
+### 7. Failure Boundaries
+
+The diagram shows three circuit breakers and one dead letter queue. These are the **blast radius limiters**:
+
+- **CB1 (RS → Redis)**: Redis slowness doesn't cascade into application-layer timeouts across all pods
+- **CB2 (RS → PSP)**: PSP timeouts are isolated to a goroutine bulkhead; don't block reservation logic for other users
+- **CB3 (OW → Postgres)**: Postgres failover doesn't crash Order Workers; they pause consumption and resume when Postgres recovers
+- **Dead Letter Topic**: Events that fail after max retries are preserved for manual replay and investigation — no data loss
+
+---
+
+### 8. Reconciliation Job
+
+The safety net that runs outside the hot path. Every 5 minutes:
+- Compares Redis inventory counter vs. confirmed orders in Postgres vs. PSP charge records
+- Detects and alerts on: oversell, duplicate charges, stuck holds, charges without orders
+- Can auto-heal certain scenarios (re-publish a missing Kafka event, release a stuck hold)
+
+This job is not on the critical path — it's a detective control, not a preventive one. The preventive controls are the atomic Redis Lua script, the idempotency key check, and the circuit breakers.
+
+---
+
+### 9. Observability
+
+Both Prometheus/Grafana (metrics) and OpenTelemetry/Jaeger (traces) instrument all services. The key signals:
+
+- `reservation_success_rate` — primary SLI
+- `kafka_consumer_lag{topic="order.created"}` — primary autoscale signal
+- `waiting_room_queue_depth` — leading indicator of system load
+- `error_budget_burn_rate` — SLO health
+
+Under a spike, the dashboard shows: waiting room queue rising → reservation service scaling out → Kafka lag stabilizing → reservation success rate holding at ≥99%.
+
+---
+
+## Reservation State Machine
+
+See [reservation-flow.mermaid](reservation-flow.mermaid) for the state machine of a single reservation attempt.
+
+## Key Design Invariants
+
+1. **The DB is never on the reservation hot path** — only Redis and the PSP are synchronous
+2. **Every PSP call has an idempotency key** — no double-charge even on retry
+3. **The inventory counter only moves in one direction during a reservation** — DECR on hold, INCR on release. The net change across holds + releases always equals confirmed orders.
+4. **The waiting room absorbs the spike** — the reservation service sees a metered, manageable flow even during a 250x surge

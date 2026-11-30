@@ -1,0 +1,258 @@
+# Incident Runbook: Live Drop
+
+This runbook covers the most common failure scenarios during or around a live flash sale or ticketing drop. All kill switches listed can be executed **without a code deployment** unless otherwise noted.
+
+---
+
+## Pre-Drop Checklist (T-30 minutes)
+
+- [ ] Inventory counter pre-seeded: `redis-cli SET inventory:{drop_id}:{item_id} {count}`
+- [ ] Waiting room service healthy: `kubectl get pods -l app=waiting-room`
+- [ ] Reservation service scaled: target pod count confirmed in Kubernetes
+- [ ] CDN cache warm: run `scripts/cache_warmer.sh {drop_id}`
+- [ ] Alert silence window open in Grafana (expected high traffic noise)
+- [ ] Status page prepared (pre-write update: "Drop opens at HH:MM")
+- [ ] On-call engineer and backup alerted; both on Slack
+- [ ] Runbook link shared in `#incidents` channel
+- [ ] Kill switch access verified (ops dashboard reachable)
+
+---
+
+## Kill Switch Reference
+
+> All of these are executable via the ops dashboard or Redis CLI. No deploy required.
+
+| Kill Switch | Command / Action | Effect | Reversible? |
+|---|---|---|---|
+| Pause the drop | `redis-cli SET drop:{drop_id}:status paused` | Waiting room stops issuing entry tokens; existing token holders get "High demand" page | Yes: set to `active` |
+| Stop all reservations | `kubectl scale deployment/reservation-service --replicas=0` | All `/reserve` calls return 503; waiting room holds users | Yes: scale back up |
+| Inventory floor | `redis-cli SET drop:{drop_id}:floor 500` | Reservations rejected when remaining < 500 (holds safety stock) | Yes: set to 0 |
+| Tighten rate limit | Update Kong rate limit plugin via Admin API (no deploy) | Halve per-user and per-IP limits | Yes: revert config |
+| Enable PSP bypass | Feature flag: `redis-cli SET ff:psp_bypass 1` | Queue payments for async processing; confirms reservation immediately | Yes: set to 0; watch for payment failure rate |
+| Redirect to waiting room | CDN rule: return 302 to `/waiting-room` for all `/reserve` paths | Sends all users to waiting room; buys time | Yes: remove CDN rule |
+| CDN cache purge | Fastly/CloudFront purge for `{drop_id}` prefix | Forces fresh content from origin | N/A |
+
+---
+
+## Incident Scenarios
+
+---
+
+### Scenario 1: p99 Latency Spike (> 2 seconds on reservation path)
+
+**Detection**: `reservation_p99_latency_ms > 2000` alert fires. Grafana dashboard shows rising latency.
+
+**Step 1: Identify the bottleneck**
+```
+Grafana: reservation-service → check per-span latency in Jaeger
+  - Redis span > 500ms? → Redis bottleneck (see Redis section below)
+  - PSP span > 2000ms? → PSP degradation (see PSP section below)
+  - Queue depth > 10K? → Reservation service needs more pods
+```
+
+**Step 2: If Redis is the bottleneck**
+- Check Redis Cluster health: `redis-cli CLUSTER INFO`
+- Check connection pool saturation in Grafana (`redis_pool_active / redis_pool_capacity`)
+- If a Redis node is unhealthy: Cluster will auto-failover within 30s; watch and confirm
+- If pool is saturated: restart reservation-service pods to drain and reconnect: `kubectl rollout restart deployment/reservation-service`
+
+**Step 3: If Kafka consumer lag is high (> 1000 messages)**
+- Scale Order Worker: `kubectl scale deployment/order-worker --replicas=50`
+- Watch lag decrease in Grafana over 2–3 minutes
+
+**Step 4: If PSP is slow**
+- Check PSP status page (bookmark it pre-drop)
+- If PSP is globally degraded: enable PSP bypass kill switch
+- Notify product manager: confirmation emails will be delayed
+
+**Step 5: If nothing else resolves it**
+- Pause the drop: `redis-cli SET drop:{drop_id}:status paused`
+- Post to status page: "High demand — sale temporarily paused; your place in line is held"
+- Diagnose root cause before resuming
+
+---
+
+### Scenario 2: Oversell Detected
+
+**Detection**: Reconciliation job alert: `confirmed_orders > inventory_total`. Or: `inventory_remaining < 0` alert.
+
+**This is a P0 incident. Escalate immediately.**
+
+**Step 1: Stop new reservations immediately**
+```bash
+redis-cli SET drop:{drop_id}:status paused
+kubectl scale deployment/reservation-service --replicas=0
+```
+
+**Step 2: Count the damage**
+```sql
+-- How many confirmed orders exist?
+SELECT COUNT(*) FROM orders WHERE drop_id = '{drop_id}' AND status = 'confirmed';
+
+-- What is the current Redis counter?
+redis-cli GET inventory:{drop_id}:{item_id}
+
+-- What is initial inventory?
+-- (should be in drop configuration table)
+SELECT inventory FROM drops WHERE drop_id = '{drop_id}';
+```
+
+**Step 3: Identify how many excess sales occurred**
+```
+excess = confirmed_order_count - initial_inventory
+```
+
+**Step 4: Decision (product manager must be involved)**
+- If `excess` is small (< 10): contact affected users directly; offer upgrades, refunds, or equivalent inventory
+- If `excess` is large: initiate refunds for the last N orders (sorted by order confirmation time descending)
+
+**Step 5: Root cause**
+- Was the Redis Lua script executing correctly? Check for Lua errors in Redis logs
+- Was there a counter sharding bug (shard counts don't add up to total)?
+- Was there a reconciliation job that incremented the counter incorrectly?
+
+**Step 6: Resume**
+- Fix root cause
+- Re-seed inventory counter to remaining available units
+- Resume the drop with a reduced inventory count
+- Post status update: "We're sorry for the delay; sale resuming with [N] remaining units"
+
+---
+
+### Scenario 3: PSP Timeout / Payment Failures Elevated
+
+**Detection**: `psp_timeout_rate > 5%` alert. Users reporting "payment failed" errors.
+
+**Step 1: Check PSP status page**
+- If PSP is globally degraded: enable PSP bypass; payments queued for async processing
+- If PSP is partially degraded (timeout, not error): reduce concurrent PSP calls via rate limit on reservation service
+
+**Step 2: Check for duplicate charges**
+```sql
+-- Any duplicate psp_charge_id?
+SELECT psp_charge_id, COUNT(*) as cnt
+FROM orders
+GROUP BY psp_charge_id
+HAVING COUNT(*) > 1;
+```
+If found: **P0 escalation** — contact PSP and begin refund process for duplicates.
+
+**Step 3: Check idempotency**
+- If users report being charged twice: check idempotency_key in Redis for their session
+- Cross-check with PSP API: `GET /charges?idempotency_key={key}`
+- If charge exists in PSP but not in Postgres orders: Order Worker likely failed; check DLQ topic
+
+**Step 4: Clear backlog**
+- If PSP recovers: payments in the async queue will process automatically
+- Monitor Kafka lag on `order.created` topic; it should drain
+
+---
+
+### Scenario 4: Redis Cluster Node Failure
+
+**Detection**: `redis_node_failure` alert. Redis Cluster rebalancing in progress.
+
+**What Redis Cluster does automatically** (within 10–30 seconds):
+1. Detects failed node
+2. Promotes replica to primary
+3. Updates Cluster topology
+4. All clients reconnect
+
+**During the failover window (up to 30 seconds)**:
+- In-flight reservation attempts will fail with connection errors
+- Circuit breaker (CB1) opens; reservation service returns 503 to users
+- Waiting room holds users (they don't see the error)
+
+**Monitoring**:
+- Watch `redis_cluster_node_count` in Grafana — should return to normal within 30s
+- Watch `circuit_breaker_state{target="redis"}` — should close within 60s of Redis recovery
+- Reservation success rate will dip and recover; this is expected
+
+**Manual action required only if**:
+- Circuit breaker doesn't close after 2 minutes → restart reservation-service pods
+- Redis Cluster doesn't elect a new primary → manually trigger failover: `redis-cli CLUSTER FAILOVER`
+- Inventory counter is lost (node holding the inventory key was the primary with no replica) → reseed: `redis-cli SET inventory:{drop_id}:{item_id} {remaining_count}`
+
+---
+
+### Scenario 5: Database (PostgreSQL) Failure
+
+**Detection**: `postgres_connection_failure` alert. Order Worker returning errors.
+
+**What happens automatically**:
+- RDS Multi-AZ triggers failover to standby (30–60 seconds)
+- Order Worker circuit breaker (CB3) opens; Kafka events accumulate (not lost — Kafka retains them)
+- When Postgres recovers, Order Worker resumes consuming and processes the backlog
+
+**During the outage**:
+- Reservation path is NOT affected (Redis handles the reservation; Postgres is off the hot path)
+- Users receive reservation confirmation normally
+- Order persistence is delayed (Kafka events are queued); users may not receive confirmation email for a few minutes
+
+**Monitor**:
+- `kafka_consumer_lag{topic="order.created"}` will spike during the outage and drain after recovery
+- `postgres_rds_failover_in_progress` metric
+
+**After recovery**:
+- Order Worker catches up automatically
+- Run reconciliation job manually to verify no gaps: check `confirmed_orders_count` vs. `initial_inventory - redis_counter`
+
+---
+
+### Scenario 6: Stuck Reservations (Holds Not Released)
+
+**Detection**: Reconciliation job alert: holds older than 12 minutes that haven't converted to orders or released.
+
+**Symptoms**: Inventory counter shows units held but not being sold; users who paid are not getting orders.
+
+**Step 1: Identify stuck holds**
+```bash
+# Expired holds the reaper has not yet released (score = expiry unix time)
+redis-cli ZRANGEBYSCORE "holds:{drop_id}:item_id" -inf "$(date +%s)" LIMIT 0 20
+redis-cli ZCOUNT "holds:{drop_id}:item_id" -inf "$(date +%s)"
+# A count that keeps growing means the reaper is not running -> check the sweeper first.
+# Pinned holds (PSP timeout) are NOT in this index: they have a hold:{drop_id}:<id> key with TTL -1.
+# Pinned holds older than 15 min with no order in Postgres are the stuck ones.
+```
+
+**Step 2: Check Order Worker**
+```bash
+kubectl logs -l app=order-worker --tail=100
+# Look for errors, panics, or connectivity issues
+```
+
+**Step 3: Check DLQ**
+- Look at dead-letter Kafka topic for failed order events
+- Replay failed events if safe (after fixing the root cause)
+
+**Step 4: Release stuck holds manually** (only if confirmed no corresponding order)
+```bash
+# Never INCR the counter by hand: it double-counts if the reaper or a retry also releases.
+# Use the idempotent release script (ZREM + DEL + INCR in one step; returns 0 if already settled):
+redis-cli EVAL "$(cat scripts/release.lua)" 3 "hold:{drop_id}:<reservation_id>" \
+  "inventory:{drop_id}:<item_id>" "holds:{drop_id}:<item_id>" "<reservation_id>"
+# Or call inventory.Counter.Release from the reconciliation job.
+```
+
+---
+
+## Communication Templates
+
+**Status Page Update — Drop Paused:**
+> We're experiencing high demand for [event name]. We've temporarily paused the sale to ensure a fair experience for everyone in line. Your position in the queue is saved. We'll resume in approximately [X] minutes. Thank you for your patience.
+
+**Status Page Update — Delay in Confirmation:**
+> You have a confirmed reservation for [event name]. Due to high processing volume, your confirmation email may be delayed by up to [X] minutes. Your spot is secured — no action needed.
+
+**Status Page Update — Oversell (Requires Product Decision):**
+> We're very sorry — due to a technical error, we issued more reservations than available inventory for [event name]. We're working to make this right and will contact affected customers individually within [X] hours. We sincerely apologize for this experience.
+
+---
+
+## Post-Incident
+
+After every incident during a drop (even a minor one):
+1. File a postmortem within 24 hours: root cause, timeline, action items
+2. Update this runbook with any new failure modes discovered
+3. File Jira tickets for all action items with owners and due dates
+4. Schedule a game day to simulate the failure mode in staging before the next drop
