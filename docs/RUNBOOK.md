@@ -231,7 +231,7 @@ kubectl logs -l app=order-worker --tail=100
 # Use the idempotent release script (ZREM + DEL + INCR in one step; returns 0 if already settled):
 redis-cli EVAL "$(cat scripts/release.lua)" 3 "hold:{drop_id}:<reservation_id>" \
   "inventory:{drop_id}:<item_id>" "holds:{drop_id}:<item_id>" "<reservation_id>"
-# Or call inventory.Counter.Release from the reconciliation job.
+# Or run the same release step from the reconciliation job.
 ```
 
 ---
