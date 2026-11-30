@@ -21,67 +21,77 @@ var ErrNegativeInventory = errors.New("inventory counter would go negative: data
 // HoldTTL is how long a reservation hold stays active before auto-release.
 const HoldTTL = 10 * time.Minute
 
-// reserveScript atomically:
-//  1. Reads the current inventory counter for the item.
-//  2. If counter > 0: decrements it and sets a TTL-based hold for the reservation.
-//  3. If counter <= 0: returns 0 (sold out).
+// reserveScript atomically decrements the counter, creates the hold and indexes
+// the hold by expiry. All keys share the {dropID} hash tag so they live in one
+// Redis Cluster slot.
 //
-// Keys:
-//
-//	KEYS[1] = inventory counter key, e.g. "inventory:{dropID}:{itemID}"
-//	KEYS[2] = hold key, e.g. "hold:{reservationID}"
-//
-// Args:
-//
-//	ARGV[1] = hold TTL in seconds
-//	ARGV[2] = userID (stored as the hold value for audit)
-//
-// Returns:
-//
-//	{1, "OK"} on success
-//	{0, "SOLD_OUT"} when count is zero
+// Keys: KEYS[1] counter, KEYS[2] hold, KEYS[3] expiry index (ZSET, score = unix expiry).
+// Args: ARGV[1] hold TTL seconds, ARGV[2] userID, ARGV[3] reservationID, ARGV[4] expiry unix seconds.
+// Returns {1, "OK"} on success, {0, "SOLD_OUT"} when the counter is zero.
 var reserveScript = redis.NewScript(`
-local counter_key = KEYS[1]
-local hold_key    = KEYS[2]
-local ttl         = tonumber(ARGV[1])
-local user_id     = ARGV[2]
-
-local count = tonumber(redis.call('GET', counter_key))
+local count = tonumber(redis.call('GET', KEYS[1]))
 if count == nil or count <= 0 then
     return {0, "SOLD_OUT"}
 end
 
-redis.call('DECR', counter_key)
-redis.call('SETEX', hold_key, ttl, user_id)
+redis.call('DECR', KEYS[1])
+redis.call('SETEX', KEYS[2], tonumber(ARGV[1]), ARGV[2])
+redis.call('ZADD', KEYS[3], tonumber(ARGV[4]), ARGV[3])
 return {1, "OK"}
 `)
 
-// releaseScript atomically releases a hold and increments the inventory counter.
-// It first checks whether the hold key still exists to avoid double-incrementing
-// (e.g., if the TTL already fired and a keyspace notification handler already released it).
+// releaseScript returns one unit to inventory if the hold is still outstanding
+// (in the expiry index, or pinned). It is idempotent: a second call finds
+// nothing to remove and does not touch the counter.
 //
-// Keys:
-//
-//	KEYS[1] = hold key, e.g. "hold:{reservationID}"
-//	KEYS[2] = inventory counter key, e.g. "inventory:{dropID}:{itemID}"
-//
-// Returns:
-//
-//	1 if hold was found and released (counter incremented)
-//	0 if hold was already gone (no-op; counter not touched)
+// Keys: KEYS[1] hold, KEYS[2] counter, KEYS[3] expiry index. Args: ARGV[1] reservationID.
+// Returns 1 if a unit was returned, 0 if the hold was already settled.
 var releaseScript = redis.NewScript(`
-local hold_key    = KEYS[1]
-local counter_key = KEYS[2]
-
-local exists = redis.call('EXISTS', hold_key)
-if exists == 0 then
+local indexed = redis.call('ZREM', KEYS[3], ARGV[1])
+local held    = redis.call('DEL', KEYS[1])
+if indexed + held == 0 then
     return 0
 end
-
-redis.call('DEL', hold_key)
-redis.call('INCR', counter_key)
+redis.call('INCR', KEYS[2])
 return 1
 `)
+
+// settleScript takes a hold out of the expiry index so the reaper can no longer
+// return its unit. With ARGV[2] = "confirm" the hold key is deleted (sale is
+// final); with "pin" it is kept without a TTL so reconciliation can still
+// Release it once the payment outcome is known.
+//
+// Keys: KEYS[1] hold, KEYS[2] expiry index. Args: ARGV[1] reservationID, ARGV[2] mode.
+// Returns 1 if the hold was still indexed, 0 otherwise (already reaped or settled).
+var settleScript = redis.NewScript(`
+local indexed = redis.call('ZREM', KEYS[2], ARGV[1])
+if indexed == 0 then
+    return 0
+end
+if ARGV[2] == 'confirm' then
+    redis.call('DEL', KEYS[1])
+else
+    redis.call('PERSIST', KEYS[1])
+end
+return 1
+`)
+
+// reapScript returns up to ARGV[2] expired, unsettled holds to inventory.
+//
+// Keys: KEYS[1] expiry index, KEYS[2] counter. Args: ARGV[1] now (unix), ARGV[2] batch limit,
+// ARGV[3] hold key prefix ("hold:{dropID}:"). Returns the number of units released.
+var reapScript = redis.NewScript(`
+local expired = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'LIMIT', 0, tonumber(ARGV[2]))
+for _, rid in ipairs(expired) do
+    redis.call('ZREM', KEYS[1], rid)
+    redis.call('DEL', ARGV[3] .. rid)
+    redis.call('INCR', KEYS[2])
+end
+return #expired
+`)
+
+// ReapBatchSize bounds how many expired holds one Reap call releases.
+const ReapBatchSize = 1000
 
 // Counter manages inventory for a single item within a drop using Redis.
 type Counter struct {
@@ -100,18 +110,25 @@ func (c *Counter) counterKey() string {
 	return fmt.Sprintf("inventory:{%s}:%s", c.dropID, c.itemID)
 }
 
-// holdKey returns the Redis key for a reservation hold.
-func holdKey(reservationID string) string {
-	return fmt.Sprintf("hold:%s", reservationID)
+// holdKey returns the Redis key for a reservation hold. It shares the {dropID}
+// hash tag with the counter key so both land in the same Redis Cluster slot,
+// which the Lua scripts require.
+func (c *Counter) holdKey(reservationID string) string {
+	return fmt.Sprintf("hold:{%s}:%s", c.dropID, reservationID)
+}
+
+// indexKey returns the Redis key of the expiry index for this item's holds.
+func (c *Counter) indexKey() string {
+	return fmt.Sprintf("holds:{%s}:%s", c.dropID, c.itemID)
 }
 
 // Reserve atomically decrements the inventory counter and creates a TTL-based hold.
 // Returns ErrSoldOut if no inventory remains. The hold will auto-expire after HoldTTL.
 func (c *Counter) Reserve(ctx context.Context, reservationID, userID string) error {
-	keys := []string{c.counterKey(), holdKey(reservationID)}
-	args := []any{int(HoldTTL.Seconds()), userID}
+	keys := []string{c.counterKey(), c.holdKey(reservationID), c.indexKey()}
+	args := []any{int(HoldTTL.Seconds()), userID, reservationID, time.Now().Add(HoldTTL).Unix()}
 
-	result, err := reserveScript.Run(ctx, c.rdb, keys, args...).Int64Slice()
+	result, err := reserveScript.Run(ctx, c.rdb, keys, args...).Slice()
 	if err != nil {
 		return fmt.Errorf("inventory reserve script: %w", err)
 	}
@@ -120,28 +137,55 @@ func (c *Counter) Reserve(ctx context.Context, reservationID, userID string) err
 		return fmt.Errorf("unexpected script result length: %d", len(result))
 	}
 
-	if result[0] == 0 {
+	// The script returns {status, label}; only the integer status is authoritative.
+	if status, ok := result[0].(int64); !ok || status == 0 {
+		if !ok {
+			return fmt.Errorf("unexpected script status type: %T", result[0])
+		}
 		return ErrSoldOut
 	}
 	return nil
 }
 
-// Release releases a hold and returns the unit to the available inventory.
-// It is safe to call multiple times; subsequent calls are no-ops (hold already gone).
+// Release returns a hold's unit to inventory. Safe to call repeatedly; only the
+// first call after Reserve changes the counter.
 func (c *Counter) Release(ctx context.Context, reservationID string) error {
-	keys := []string{holdKey(reservationID), c.counterKey()}
-
-	released, err := releaseScript.Run(ctx, c.rdb, keys).Int64()
-	if err != nil {
+	keys := []string{c.holdKey(reservationID), c.counterKey(), c.indexKey()}
+	if err := releaseScript.Run(ctx, c.rdb, keys, reservationID).Err(); err != nil {
 		return fmt.Errorf("inventory release script: %w", err)
 	}
+	return nil
+}
 
-	if released == 0 {
-		// Hold was already gone (TTL fired or concurrent release). This is expected;
-		// the keyspace notification handler may have already released it.
-		return nil
+// Confirm marks a hold as a completed sale so Reap never returns its unit.
+func (c *Counter) Confirm(ctx context.Context, reservationID string) error {
+	return c.settle(ctx, reservationID, "confirm")
+}
+
+// Pin keeps a unit consumed while the payment outcome is unknown; reconciliation
+// later calls Confirm or Release.
+func (c *Counter) Pin(ctx context.Context, reservationID string) error {
+	return c.settle(ctx, reservationID, "pin")
+}
+
+func (c *Counter) settle(ctx context.Context, reservationID, mode string) error {
+	keys := []string{c.holdKey(reservationID), c.indexKey()}
+	if err := settleScript.Run(ctx, c.rdb, keys, reservationID, mode).Err(); err != nil {
+		return fmt.Errorf("inventory settle script: %w", err)
 	}
 	return nil
+}
+
+// Reap returns up to ReapBatchSize expired, unsettled holds to inventory and
+// reports how many it released. Run it on a short interval from a sweeper.
+func (c *Counter) Reap(ctx context.Context) (int64, error) {
+	prefix := fmt.Sprintf("hold:{%s}:", c.dropID)
+	n, err := reapScript.Run(ctx, c.rdb, []string{c.indexKey(), c.counterKey()},
+		time.Now().Unix(), ReapBatchSize, prefix).Int64()
+	if err != nil {
+		return 0, fmt.Errorf("inventory reap script: %w", err)
+	}
+	return n, nil
 }
 
 // Remaining returns the current available inventory count.
@@ -174,13 +218,8 @@ func (c *Counter) Seed(ctx context.Context, units int64, overwrite bool) error {
 		return c.rdb.Set(ctx, key, units, 0).Err()
 	}
 	// SET NX — only set if not already present.
-	ok, err := c.rdb.SetNX(ctx, key, units, 0).Result()
-	if err != nil {
+	if err := c.rdb.SetNX(ctx, key, units, 0).Err(); err != nil {
 		return fmt.Errorf("seed inventory counter: %w", err)
-	}
-	if !ok {
-		// Key already existed; this is fine.
-		return nil
 	}
 	return nil
 }

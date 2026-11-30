@@ -207,10 +207,12 @@ If found: **P0 escalation** — contact PSP and begin refund process for duplica
 
 **Step 1: Identify stuck holds**
 ```bash
-# Find hold keys older than 12 minutes
-redis-cli SCAN 0 MATCH "hold:*" COUNT 100
-# Check TTL of each; holds with TTL > 0 and < 480s (10 min TTL - elapsed) are still valid
-# Holds with TTL = -2 (expired) but no order in Postgres = stuck
+# Expired holds the reaper has not yet released (score = expiry unix time)
+redis-cli ZRANGEBYSCORE "holds:{drop_id}:item_id" -inf "$(date +%s)" LIMIT 0 20
+redis-cli ZCOUNT "holds:{drop_id}:item_id" -inf "$(date +%s)"
+# A count that keeps growing means the reaper is not running -> check the sweeper first.
+# Pinned holds (PSP timeout) are NOT in this index: they have a hold:{drop_id}:<id> key with TTL -1.
+# Pinned holds older than 15 min with no order in Postgres are the stuck ones.
 ```
 
 **Step 2: Check Order Worker**
@@ -225,8 +227,11 @@ kubectl logs -l app=order-worker --tail=100
 
 **Step 4: Release stuck holds manually** (only if confirmed no corresponding order)
 ```bash
-redis-cli INCR inventory:{drop_id}:{item_id}
-redis-cli DEL hold:{reservation_id}
+# Never INCR the counter by hand: it double-counts if the reaper or a retry also releases.
+# Use the idempotent release script (ZREM + DEL + INCR in one step; returns 0 if already settled):
+redis-cli EVAL "$(cat scripts/release.lua)" 3 "hold:{drop_id}:<reservation_id>" \
+  "inventory:{drop_id}:<item_id>" "holds:{drop_id}:<item_id>" "<reservation_id>"
+# Or call inventory.Counter.Release from the reconciliation job.
 ```
 
 ---

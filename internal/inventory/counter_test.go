@@ -111,11 +111,11 @@ func TestNoOversellUnderConcurrency(t *testing.T) {
 	}
 
 	var (
-		mu       sync.Mutex
+		mu        sync.Mutex
 		successes int
 		soldOuts  int
 		errors    []error
-		wg       sync.WaitGroup
+		wg        sync.WaitGroup
 	)
 
 	for i := 0; i < concurrent_users; i++ {
@@ -234,5 +234,84 @@ func TestReleaseIsIdempotent(t *testing.T) {
 	// Should be 5 (original) — released once, not twice.
 	if remaining != 5 {
 		t.Errorf("expected 5 after idempotent double-release, got %d", remaining)
+	}
+}
+
+// expireHold backdates a hold in the expiry index so Reap treats it as expired.
+func expireHold(t *testing.T, rdb redis.UniversalClient, dropID, itemID, reservationID string) {
+	t.Helper()
+	idx := fmt.Sprintf("holds:{%s}:%s", dropID, itemID)
+	if err := rdb.ZAdd(context.Background(), idx, redis.Z{Score: 1, Member: reservationID}).Err(); err != nil {
+		t.Fatalf("backdate hold: %v", err)
+	}
+}
+
+// TestReapReturnsExpiredHolds verifies that an expired, unsettled hold is returned exactly once.
+func TestReapReturnsExpiredHolds(t *testing.T) {
+	rdb := newTestRedis(t)
+	ctx := context.Background()
+	dropID, itemID := "drop_test_reap", "item_1"
+	t.Cleanup(func() { cleanupKeys(t, rdb, fmt.Sprintf("*%s*", dropID)) })
+
+	c := inventory.New(rdb, dropID, itemID)
+	if err := c.Seed(ctx, 5, true); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	if err := c.Reserve(ctx, "res_exp", "user_A"); err != nil {
+		t.Fatalf("Reserve: %v", err)
+	}
+	expireHold(t, rdb, dropID, itemID, "res_exp")
+
+	for i := 0; i < 2; i++ {
+		if _, err := c.Reap(ctx); err != nil {
+			t.Fatalf("Reap: %v", err)
+		}
+	}
+	if remaining, _ := c.Remaining(ctx); remaining != 5 {
+		t.Errorf("expected 5 remaining after reap, got %d", remaining)
+	}
+}
+
+// TestSettledHoldsAreNeverReaped verifies Confirm and Pin keep the unit consumed.
+func TestSettledHoldsAreNeverReaped(t *testing.T) {
+	rdb := newTestRedis(t)
+	ctx := context.Background()
+	dropID, itemID := "drop_test_settle", "item_1"
+	t.Cleanup(func() { cleanupKeys(t, rdb, fmt.Sprintf("*%s*", dropID)) })
+
+	c := inventory.New(rdb, dropID, itemID)
+	if err := c.Seed(ctx, 5, true); err != nil {
+		t.Fatalf("Seed: %v", err)
+	}
+	for _, id := range []string{"res_paid", "res_unknown"} {
+		if err := c.Reserve(ctx, id, "user_A"); err != nil {
+			t.Fatalf("Reserve: %v", err)
+		}
+	}
+	if err := c.Confirm(ctx, "res_paid"); err != nil {
+		t.Fatalf("Confirm: %v", err)
+	}
+	if err := c.Pin(ctx, "res_unknown"); err != nil {
+		t.Fatalf("Pin: %v", err)
+	}
+	expireHold(t, rdb, dropID, itemID, "res_paid")
+	expireHold(t, rdb, dropID, itemID, "res_unknown")
+	// Backdating re-indexes them, so settle again to model the real ordering.
+	_ = c.Confirm(ctx, "res_paid")
+	_ = c.Pin(ctx, "res_unknown")
+
+	if _, err := c.Reap(ctx); err != nil {
+		t.Fatalf("Reap: %v", err)
+	}
+	if remaining, _ := c.Remaining(ctx); remaining != 3 {
+		t.Errorf("expected 3 remaining, got %d", remaining)
+	}
+
+	// Reconciliation finds no charge for the pinned hold and releases it.
+	if err := c.Release(ctx, "res_unknown"); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if remaining, _ := c.Remaining(ctx); remaining != 4 {
+		t.Errorf("expected 4 remaining after releasing pinned hold, got %d", remaining)
 	}
 }

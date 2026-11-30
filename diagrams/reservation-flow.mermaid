@@ -40,7 +40,8 @@ stateDiagram-v2
     note right of HoldCreated
         Redis Lua script (atomic):
         GET counter → if > 0 → DECR
-        SETEX hold:reservation_id TTL user_id
+        SETEX hold:{drop}:reservation_id TTL user_id
+        ZADD holds:{drop}:item expiry reservation_id
     end note
 
     note right of PaymentConfirmed

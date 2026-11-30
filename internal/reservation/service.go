@@ -58,10 +58,10 @@ type ReservationResult struct {
 
 // Common errors.
 var (
-	ErrSoldOut             = inventory.ErrSoldOut
-	ErrInvalidRequest      = errors.New("invalid reservation request")
-	ErrPaymentFailed       = errors.New("payment failed")
-	ErrPaymentUnknown      = errors.New("payment outcome unknown: will reconcile")
+	ErrSoldOut        = inventory.ErrSoldOut
+	ErrInvalidRequest = errors.New("invalid reservation request")
+	ErrPaymentFailed  = errors.New("payment failed")
+	ErrPaymentUnknown = errors.New("payment outcome unknown: will reconcile")
 )
 
 // Service orchestrates the reservation flow.
@@ -104,14 +104,11 @@ func (s *Service) Reserve(ctx context.Context, req ReservationRequest) (Reservat
 		return ReservationResult{}, fmt.Errorf("inventory reserve: %w", err)
 	}
 
-	// If anything fails after this point, we must release the hold.
-	// We use a boolean to track whether payment succeeded so we know
-	// whether to release on a Kafka failure (we don't release if paid —
-	// reconciliation will re-publish the order event).
-	paymentSucceeded := false
+	// Release the hold on any definitive failure before payment settles. If the
+	// release itself fails, the reaper returns the unit once the hold expires.
+	paymentSettled := false
 	defer func() {
-		if !paymentSucceeded {
-			// Best-effort release. If this fails, the TTL will auto-release within 10 minutes.
+		if !paymentSettled {
 			_ = s.inventory.Release(context.Background(), reservationID)
 		}
 	}()
@@ -134,17 +131,23 @@ func (s *Service) Reserve(ctx context.Context, req ReservationRequest) (Reservat
 	if err != nil {
 		// Distinguish between definitive failure and unknown outcome (timeout).
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			// PSP timeout: outcome is unknown. We will NOT release the hold here.
-			// The reconciliation job will check PSP by idempotency_key and either:
-			//   - Find the charge: re-publish order.created.
-			//   - Find no charge: release the hold.
-			paymentSucceeded = true // suppress deferred release; reconciliation handles it
+			// PSP timeout: outcome is unknown. Pin the hold so the reaper cannot
+			// return the unit; reconciliation checks the PSP by idempotency_key and either
+			// confirms (charge found, re-publish order.created) or releases (no charge).
+			paymentSettled = true
+			_ = s.inventory.Pin(context.Background(), reservationID)
 			return ReservationResult{}, ErrPaymentUnknown
 		}
 		return ReservationResult{}, fmt.Errorf("%w: %v", ErrPaymentFailed, err)
 	}
 
-	paymentSucceeded = true
+	paymentSettled = true
+	// Confirm with a fresh context: the request context may be nearly expired,
+	// and an unconfirmed paid hold would be reaped and resold.
+	if err := s.inventory.Confirm(context.Background(), reservationID); err != nil {
+		// The charge is taken; keep the unit consumed and let reconciliation settle it.
+		_ = s.inventory.Pin(context.Background(), reservationID)
+	}
 
 	// Step 3: Publish order.created to Kafka.
 	now := time.Now().UTC()

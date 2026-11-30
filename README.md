@@ -111,7 +111,8 @@ flash-sale-platform/
 │   └── reservation-service/
 │       └── main.go
 ├── scripts/
-│   └── load_test.js                 ← k6 load test script (spike profile)
+│   ├── load_test.js                 ← k6 load test script (spike profile)
+│   └── release.lua                  ← Idempotent manual release (runbook)
 ├── iac/
 │   └── terraform/
 │       ├── main.tf                  ← Placeholder IaC structure
@@ -154,17 +155,22 @@ cp .env.example .env
 # Edit .env with your local Redis/Kafka addresses
 
 go mod tidy
+# Inventory and reservation tests need Redis on localhost:6379 (they skip if it is down)
 go test ./internal/...
 
 # Run the reservation service
 go run ./cmd/reservation-service/
 ```
 
+Not wired in the prototype: the expiry-index sweeper (call `inventory.Counter.Reap` on a short interval per active item) and the reconciliation job. Both are specified in `docs/PROPOSAL.md`.
+
+To export the HLD diagram to an image: `npx @mermaid-js/mermaid-cli -i diagrams/hld.mermaid -o diagrams/hld.png`.
+
 The prototype demonstrates:
 - Atomic inventory decrement via Redis Lua script (no race condition)
 - Idempotency key generation and validation
 - Kafka event publish for order pipeline
-- TTL-based reservation hold with auto-release
+- TTL-based reservation hold with release via an expiry-index reaper (`Reap`), `Confirm` after payment and `Pin` when the PSP outcome is unknown
 
 ---
 

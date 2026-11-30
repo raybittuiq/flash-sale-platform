@@ -182,8 +182,8 @@ func TestReserveValidationErrors(t *testing.T) {
 	svc := reservation.New(inv, psp, pub)
 
 	tests := []struct {
-		name    string
-		mutate  func(r *reservation.ReservationRequest)
+		name   string
+		mutate func(r *reservation.ReservationRequest)
 	}{
 		{"missing user_id", func(r *reservation.ReservationRequest) { r.UserID = "" }},
 		{"missing drop_id", func(r *reservation.ReservationRequest) { r.DropID = "" }},
