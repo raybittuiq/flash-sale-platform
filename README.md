@@ -12,6 +12,7 @@
 - [Repository Structure](#repository-structure)
 - [Architecture Overview](#architecture-overview)
 - [How to Read This Proposal](#how-to-read-this-proposal)
+- [Running the Prototype](#running-the-prototype)
 - [Running Load Tests](#running-load-tests)
 
 ---
@@ -93,19 +94,31 @@ flash-sale-platform/
 │   └── RUNBOOK.md                   ← Incident runbook for a live drop
 ├── diagrams/
 │   ├── hld.mermaid                  ← High-level design source
-│   ├── hld.png / hld.pdf            ← Exported HLD diagram
 │   ├── hld.md                       ← Diagram walkthrough
-│   ├── reservation-flow.mermaid     ← Reservation state machine
-│   └── reservation-flow.png / .pdf  ← Exported state machine
-├── pdf/                             ← PDF copies of README, PROPOSAL, RUNBOOK, walkthrough and ADRs
+│   └── reservation-flow.mermaid    ← Reservation state machine
+├── internal/
+│   ├── reservation/
+│   │   ├── service.go               ← Reservation service (prototype)
+│   │   └── service_test.go
+│   ├── inventory/
+│   │   ├── counter.go               ← Redis atomic decrement with Lua
+│   │   └── counter_test.go
+│   ├── order/
+│   │   └── publisher.go             ← Kafka order event publisher
+│   └── middleware/
+│       └── idempotency.go           ← Idempotency key middleware
+├── cmd/
+│   └── reservation-service/
+│       └── main.go
 ├── scripts/
-│   ├── load_test.js                 ← k6 load test script (spike profile)
-│   └── release.lua                  ← Idempotent manual release (runbook)
+│   └── load_test.js                 ← k6 load test script (spike profile)
 ├── iac/
 │   └── terraform/
 │       ├── main.tf                  ← Placeholder IaC structure
 │       └── variables.tf
-└── .env.example                     ← Env var template (no secrets)
+├── .env.example                     ← Env var template (no secrets)
+├── go.mod
+└── go.sum
 ```
 
 ---
@@ -128,7 +141,30 @@ Full diagram: [diagrams/hld.mermaid](diagrams/hld.mermaid) | Walkthrough: [diagr
 2. **Read [diagrams/hld.md](diagrams/hld.md)** for a walkthrough of the architecture diagram.
 3. **Browse [docs/adr/](docs/adr/)** for the trade-off reasoning behind each major decision.
 4. **Check [docs/RUNBOOK.md](docs/RUNBOOK.md)** for the live-incident procedure.
-5. **See [scripts/load_test.js](scripts/load_test.js)** for the k6 spike test profile.
+5. **See [internal/](internal/)** for prototype Go code illustrating key design patterns.
+6. **See [scripts/load_test.js](scripts/load_test.js)** for the k6 spike test profile.
+
+---
+
+## Running the Prototype
+
+```bash
+# Prerequisites: Go 1.22+, Redis running locally
+cp .env.example .env
+# Edit .env with your local Redis/Kafka addresses
+
+go mod tidy
+go test ./internal/...
+
+# Run the reservation service
+go run ./cmd/reservation-service/
+```
+
+The prototype demonstrates:
+- Atomic inventory decrement via Redis Lua script (no race condition)
+- Idempotency key generation and validation
+- Kafka event publish for order pipeline
+- TTL-based reservation hold with auto-release
 
 ---
 

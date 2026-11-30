@@ -132,36 +132,34 @@ For inventory count reads (the "X remaining" display), the API gateway coalesces
 **Atomic Decrement via Redis Lua Script**
 
 ```lua
--- reserve.lua  (all keys share the {drop_id} hash tag -> one Redis Cluster slot)
--- KEYS[1] = "inventory:{drop_id}:item_id"   counter
--- KEYS[2] = "hold:{drop_id}:reservation_id" hold record (TTL)
--- KEYS[3] = "holds:{drop_id}:item_id"       expiry index (ZSET, score = unix expiry)
--- ARGV    = ttl_seconds (600), user_id, reservation_id, expiry_unix
-local count = tonumber(redis.call('GET', KEYS[1]))
+-- reserve.lua
+local key = KEYS[1]           -- e.g. "inventory:drop_id:item_id"
+local hold_key = KEYS[2]      -- e.g. "hold:reservation_id"
+local ttl = tonumber(ARGV[1]) -- reservation hold TTL in seconds (600)
+local user_id = ARGV[2]
+
+local count = tonumber(redis.call('GET', key))
 if count == nil or count <= 0 then
     return {0, "SOLD_OUT"}
 end
 
-redis.call('DECR', KEYS[1])
-redis.call('SETEX', KEYS[2], tonumber(ARGV[1]), ARGV[2])
-redis.call('ZADD', KEYS[3], tonumber(ARGV[4]), ARGV[3])
+redis.call('DECR', key)
+redis.call('SETEX', hold_key, ttl, user_id)
 return {1, "OK"}
 ```
 
 This runs as a single atomic operation in Redis. No race condition is possible — Redis is single-threaded for command execution. The key design properties:
 
-- `inventory:{drop_id}:item_id` counter is pre-seeded before the drop goes live (e.g., `SET inventory:{drop123}:item456 50000`)
-- Each successful decrement creates a **hold record** (`hold:{drop_id}:reservation_id`, 10-minute TTL) and an entry in the per-item **expiry index** (`holds:{drop_id}:item_id`, a sorted set scored by expiry time)
-- The `{drop_id}` hash tag keeps the counter, hold and index in one Redis Cluster slot, which multi-key Lua scripts require (otherwise `CROSSSLOT`)
-- If payment succeeds: `Confirm` removes the hold from the expiry index and deletes the hold key; the order is persisted in Postgres
-- If payment definitively fails: `Release` removes the hold and **increments** the counter back
-- If the PSP outcome is unknown (timeout): `Pin` removes the hold from the expiry index without returning the unit; reconciliation later calls `Confirm` (charge found) or `Release` (no charge)
+- `inventory:drop_id:item_id` counter is pre-seeded before the drop goes live (e.g., `SET inventory:drop123:item456 50000`)
+- Each successful decrement creates a **hold record** (`hold:reservation_id`) with a 10-minute TTL
+- If payment succeeds: hold is converted to a confirmed order in Postgres; hold key deleted from Redis
+- If payment fails or TTL expires: a background process (Lua script or Redis keyspace notification) **increments** the counter back — releasing the hold back to inventory
 
 **TTL-Based Holds and Release**
 
-- A **reaper** calls `Reap` every few seconds: one Lua script pops up to 1,000 expired entries from the expiry index, deletes their hold keys and `INCR`s the counter for each. Pinned and confirmed holds are no longer in the index, so they are never returned.
-- Keyspace `expired` notifications are deliberately **not** used: they are fire-and-forget (lost if the consumer is down), and by the time one fires the hold key is already gone, so there is nothing left to key an idempotent release on. The sorted-set index is durable and replayable.
-- The reservation service also explicitly releases on definitive payment failure so units return immediately rather than waiting for the reaper.
+- Redis keyspace notifications are enabled for `expired` events on the `hold:*` namespace
+- A **hold-release consumer** listens for these events and executes `INCR inventory:drop_id:item_id`
+- This is the auto-release path. The reservation service also explicitly releases on payment failure (belt and suspenders).
 - A periodic reconciliation job (every 5 minutes) cross-checks: holds in Redis vs. confirmed orders in Postgres vs. inventory counter — alerts on any discrepancy.
 
 **Hot-Key Handling**
@@ -424,7 +422,7 @@ For scheduled drops: reservation service is pre-scaled (see 2.7). For unschedule
 | Failure Scenario | Detection | Recovery |
 |---|---|---|
 | Payment succeeded, order write failed | PSP returns charge_id; Kafka publish fails | Order Worker retries; idempotency key prevents re-charge; dead-letter queue for manual review if 5 retries fail |
-| Reservation TTL expired during payment | Hold passes its expiry score in `holds:{drop_id}:item_id` | Reaper releases the unit; PSP call aborted (timeout < TTL); user sent to waiting room |
+| Reservation TTL expired during payment | hold:reservation_id TTL fires in Redis | Inventory auto-released; PSP call aborted (timeout < TTL); user sent to waiting room |
 | Queue consumer crash mid-processing | Kafka offset not committed | Consumer group rebalance; event reprocessed (idempotency prevents duplicate order) |
 | PSP timeout, outcome unknown | No response within 5s | Store event in reconciliation queue; async PSP status check; if charge exists → create order; if no charge → release hold |
 | Redis node failure | Redis Cluster detects and elects new primary | < 30s failover; in-flight reservations during this window may fail (returned as 503, user retries) |
