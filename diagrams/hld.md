@@ -34,7 +34,7 @@ All 10M users hit the same entry point: the CDN. No request goes directly to any
 ### 3. API Gateway (Kong)
 
 - Validates the entry token (JWT signature + expiry + binding) — no origin hit for invalid tokens
-- Applies per-IP and per-user rate limits (implemented via Redis counters in Kong)
+- Applies per-IP and per-user rate limits on `/reserve` (Redis counters in Kong); join, status and enter traffic is rate-limited earlier, at the CDN/WAF edge
 - Terminates TLS; handles request routing
 - The rate limit configuration is externally adjustable without a code deployment (kill switch capability)
 
@@ -46,7 +46,7 @@ This is the hot path. Its design is optimized for sub-100ms latency per operatio
 
 1. **Idempotency claim**: `SET idempotency:{key} processing NX EX 30`. If the key already holds a result, return it (no processing, no charge); if another request holds the claim, return "pending". The claim happens before any inventory is touched, so a retry can never decrement twice.
 2. **Inventory hold**: Execute the Redis Lua script — atomically checks counter > 0, decrements it, creates a TTL-based hold record and adds the hold to the expiry index. This is the single atomic operation that prevents overselling. The response to the user at this point is the reservation-path SLO (p99 < 500 ms).
-3. **PSP call** (payment confirmation, tracked separately: p99 < 3 s): Charge the user via the external payment provider. The idempotency key is passed to the PSP — if this call times out and we retry, the PSP returns the original charge result (no double-charge). A timeout pins the hold (it cannot be reaped) until reconciliation learns the outcome.
+3. **PSP call** (payment confirmation, tracked separately: p99 < 3 s): Charge the user via the external payment provider. The idempotency key is passed to the PSP, which returns the original charge result for a repeated key (no double-charge). A timeout is not retried inline: the hold is pinned (it cannot be reaped) and reconciliation checks the PSP by the same key to learn the outcome.
 4. **Confirm and publish**: On success the hold is confirmed (removed from the expiry index so it can never be returned to inventory), then `order.created` is published to Kafka. If the publish fails, the event goes to an outbox that reconciliation drains. The service returns "confirmed" to the user.
 
 **Circuit breakers** sit between the Reservation Service and both Redis (CB1) and the PSP (CB2). If either dependency degrades, the circuit breaker opens and returns a fast failure rather than cascading timeouts.

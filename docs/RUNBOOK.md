@@ -27,9 +27,9 @@ This runbook covers the most common failure scenarios during or around a live fl
 |---|---|---|---|
 | Pause the drop | `redis-cli SET drop:{drop_id}:status paused` | Waiting room stops issuing entry tokens; existing token holders get "High demand" page | Yes: set to `active` |
 | Stop all reservations | `kubectl scale deployment/reservation-service --replicas=0` | All `/reserve` calls return 503; waiting room holds users | Yes: scale back up |
-| Inventory floor | `redis-cli SET drop:{drop_id}:floor 500` | Reservations rejected when remaining < 500 (holds safety stock) | Yes: set to 0 |
+| Inventory floor | `redis-cli SET drop:{drop_id}:floor 500` | The reserve script stops selling once remaining ≤ 500 (holds back 500 units as safety stock) | Yes: set to 0 |
 | Tighten rate limit | Update Kong rate limit plugin via Admin API (no deploy) | Halve per-user and per-IP limits | Yes: revert config |
-| Enable PSP bypass | Feature flag: `redis-cli SET ff:psp_bypass 1` | Queue payments for async processing; reservation confirmed provisionally (reversed and released if the async charge fails) | Yes: set to 0; watch for payment failure rate |
+| Enable PSP bypass | Feature flag: `redis-cli SET ff:psp_bypass 1` | Queue payments for async processing; reservation confirmed provisionally, queued payments are pinned so the reaper cannot release them (reversed and released if the async charge fails) | Yes: set to 0; watch for payment failure rate |
 | Redirect to waiting room | CDN rule: return 302 to `/waiting-room` for all `/reserve` paths | Sends all users to waiting room; buys time | Yes: remove CDN rule |
 | CDN cache purge | Fastly/CloudFront purge for `{drop_id}` prefix | Forces fresh content from origin | N/A |
 

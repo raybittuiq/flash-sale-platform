@@ -139,13 +139,15 @@ For inventory count reads (the "X remaining" display), the API gateway coalesces
 -- KEYS[1] = "inventory:{drop_id}:item_id"    counter
 -- KEYS[2] = "hold:{drop_id}:reservation_id"  hold record (TTL)
 -- KEYS[3] = "holds:{drop_id}:item_id"        expiry index (sorted set, score = unix expiry time)
+-- KEYS[4] = "drop:{drop_id}:floor"           optional safety-stock floor (kill switch); absent = 0
 -- ARGV    = ttl_seconds (600), user_id, reservation_id, expiry_unix
 if redis.call('EXISTS', KEYS[2]) == 1 then
     return {1, "ALREADY_HELD"}   -- retry of the same reservation: never decrement twice
 end
 
 local count = tonumber(redis.call('GET', KEYS[1]))
-if count == nil or count <= 0 then
+local floor = tonumber(redis.call('GET', KEYS[4])) or 0
+if count == nil or count <= floor then
     return {0, "SOLD_OUT"}
 end
 
@@ -561,6 +563,7 @@ What would break first as load grows, in order: the PSP rate limit (raise it or 
 | `waiting_room_slot_rate` | Entry token issuance rate | Drops > 50% from baseline |
 | `expired_holds_overdue` | Index entries past expiry that the reaper has not returned (reaper health) | > 0 for 30s |
 | `pending_psp_holds_age` | Age of the oldest pinned hold (unresolved payment outcome) | > 15 min |
+| `waiting_room_status_origin_rps` | Requests for the status object that miss the CDN and reach the origin; the 10M polling users are only free while this stays near zero | > 5K rps |
 | `error_budget_burn_rate` | 99.95% SLO consumption | > 14.4x over both 5 min and 1 h windows (fast burn) |
 
 **Logs (structured JSON → ClickHouse or CloudWatch Logs Insights):**
@@ -573,7 +576,7 @@ Must-have log fields on every reservation request:
   "reservation_id": "...",
   "drop_id": "...",
   "idempotency_key": "...",
-  "status": "success|sold_out|rate_limited|invalid_token",
+  "status": "success|sold_out|rate_limited|invalid_token|pending|payment_unknown",
   "latency_ms": 143,
   "redis_hit": true,
   "inventory_remaining": 4231
@@ -583,8 +586,8 @@ Must-have log fields on every reservation request:
 **Traces (OpenTelemetry → Jaeger or Tempo):**
 
 Instrument:
-- Waiting room enqueue + slot issuance
-- Reservation service: Redis DECR, PSP call, Kafka publish (each as a span)
+- Waiting room join and enter (token mint)
+- Reservation service: idempotency claim, Redis Lua hold, PSP call, Confirm, Kafka publish (each as a span)
 - Order Worker: Kafka consume, Postgres insert
 
 Under spike conditions, do not sample at 100% — use head-based sampling at 1%, with tail-based sampling (always sample errors and p99+ latency requests).
@@ -635,9 +638,9 @@ See [docs/RUNBOOK.md](RUNBOOK.md) for the full runbook.
 |---|---|---|
 | Pause the drop | Set `drop:{drop_id}:status` = `paused` in Redis | Waiting room stops issuing entry tokens; existing tokens rejected |
 | Stop reservation service | Scale to 0 pods (Kubernetes) | All reservations return 503; waiting room holds users |
-| Enable inventory floor | Set `drop:{drop_id}:floor` = N in Redis | Reject reservations when remaining < N (hold back safety stock) |
+| Enable inventory floor | Set `drop:{drop_id}:floor` = N in Redis | The reserve script stops selling once remaining ≤ N (holds back N units as safety stock) |
 | Rate limit tighten | Update Kong rate limit config (no deploy) | Halve per-user and per-IP limits immediately |
-| PSP bypass mode | Feature flag `ff:psp_bypass` = 1 | Queue payment for async processing and confirm the reservation provisionally; if the async charge later fails, the hold is released and the user is told (risk: some provisional confirmations will be reversed) |
+| PSP bypass mode | Feature flag `ff:psp_bypass` = 1 | Queue payment for async processing and confirm the reservation provisionally. Queued payments are pinned so the reaper cannot release their holds; if the async charge later fails, the hold is released and the user is told (risk: some provisional confirmations will be reversed) |
 
 ---
 
@@ -665,7 +668,7 @@ For read paths (inventory count displays, catalog), we choose **AP**: serve stal
 
 **Chosen**: Synchronous reservation + payment confirmation; asynchronous order persistence and notifications.
 
-**Synchronous**: User receives a "you're confirmed" response before the HTTP connection closes. This requires the reservation (Redis DECR) and payment (PSP) to both complete synchronously. PSP calls add ~500ms–2s latency but are unavoidable for user experience. For this reason the 500 ms p99 target applies to the hold step, and payment confirmation has its own p99 target (< 3 s).
+**Synchronous**: User receives a "you're confirmed" response before the HTTP connection closes. This requires the reservation (the Redis hold) and payment (PSP) to both complete synchronously. PSP calls add ~500ms–2s latency but are unavoidable for user experience. For this reason the 500 ms p99 target applies to the hold step, and payment confirmation has its own p99 target (< 3 s).
 
 **Asynchronous**: Order Worker persists the confirmed order to Postgres asynchronously. User is confirmed before the DB write; if the DB write fails, the reconciliation job detects and repairs it. This is acceptable because the payment has succeeded and the reservation is confirmed in Redis.
 
@@ -686,9 +689,9 @@ The cost: running 2x baseline capacity during peak hours in each region — roug
 | Component | Decision | Rationale |
 |---|---|---|
 | Queue | Build on Kafka (already operated) | Low marginal cost; familiar ops model |
-| Waiting room | Build on Redis sorted set | Simple, fits our ops model; no vendor lock-in |
+| Waiting room | Build on Redis sorted sets | A managed waiting room (Queue-it, Cloudflare Waiting Room) is a credible buy. We build because admission must be driven by our own limits (PSP cap, remaining inventory, Kafka lag) and to avoid per-user vendor pricing at 10M users; revisit if team capacity is short |
 | Bot protection | Buy (Cloudflare Turnstile or similar) | High adversarial sophistication; buy expertise |
-| Rate limiting | Buy (Kong plugin) | Standard, low-risk |
+| Rate limiting | Buy (Kong plugin for `/reserve`; CDN/WAF rules at the edge) | Standard, low-risk |
 | Circuit breakers | Reuse an open-source library (e.g., sony/gobreaker) | Thin library; not a core vendor dependency |
 | Observability | Buy (Datadog or Grafana Cloud) | High value, complex to self-host |
 
@@ -718,7 +721,7 @@ Changes:
 
 Changes:
 - **Atomic inventory**: Replace DB-based inventory check with Redis Lua DECR as the authoritative counter; DB becomes a record of confirmed orders only (inventory rows keep being updated in parallel until the canary succeeds, which keeps rollback safe)
-- **Virtual waiting room**: Deploy waiting room service; integrate entry token validation at API gateway
+- **Virtual waiting room**: Deploy the waiting room service, its dedicated Redis cluster and the CDN-cached status object; integrate entry token validation at API gateway
 - **Async order pipeline**: Deploy Kafka producer in Reservation Service; deploy Order Worker consuming `order.created`; Postgres write moves to Order Worker
 - **Idempotency**: Add idempotency key generation and validation throughout the reservation-to-payment path
 - **Observability**: Deploy Prometheus + Grafana with the signal set from Section 4; add OpenTelemetry instrumentation

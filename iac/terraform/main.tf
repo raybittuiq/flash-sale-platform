@@ -81,9 +81,28 @@ data "aws_subnets" "private" {
 # }
 
 # ─── ElastiCache Redis Cluster ───
+# Cluster mode on, and never evict: a counter, hold or idempotency key silently evicted
+# under memory pressure would break the no-oversell and no-double-charge guarantees.
+resource "aws_elasticache_parameter_group" "cluster_noeviction" {
+  name   = "${var.project_name}-${var.environment}-cluster-noeviction"
+  family = "redis7"
+
+  parameter {
+    name  = "cluster-enabled"
+    value = "yes"
+  }
+
+  parameter {
+    name  = "maxmemory-policy"
+    value = "noeviction"
+  }
+}
+
 resource "aws_elasticache_replication_group" "inventory" {
   replication_group_id = "${var.project_name}-${var.environment}-inventory"
   description          = "Inventory counters, holds, idempotency keys, rate limits"
+  engine_version       = "7.1"
+  parameter_group_name = aws_elasticache_parameter_group.cluster_noeviction.name
 
   node_type                  = "cache.r7g.xlarge" # sized for command throughput, not memory: the keyspace is small
   automatic_failover_enabled = true
@@ -110,6 +129,8 @@ resource "aws_elasticache_replication_group" "inventory" {
 resource "aws_elasticache_replication_group" "waiting_room" {
   replication_group_id = "${var.project_name}-${var.environment}-waiting-room"
   description          = "Waiting room sorted sets (128 logical shards)"
+  engine_version       = "7.1"
+  parameter_group_name = aws_elasticache_parameter_group.cluster_noeviction.name
 
   node_type                  = "cache.r7g.large"
   automatic_failover_enabled = true
