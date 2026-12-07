@@ -33,7 +33,7 @@ Read traffic is served from the nearest region:
 1. Alert fires; on-call engineer notified
 2. Waiting room stops issuing new entry tokens (no new reservations enter pipeline)
 3. Automated failover: distributed lock in a geo-replicated Redis (or Consul) elects the next write region
-4. New write region's Redis inventory counter is seeded from: `confirmed_orders.count` in the most recent Postgres snapshot
+4. Wait for in-flight payments to drain (longer than the 5 s PSP timeout). The new write region's Redis inventory counter is then seeded from `initial_inventory − confirmed_orders (Postgres) − charges the PSP shows that are not yet orders`. Unpaid holds in the old region are not carried over; a late successful charge for one of them is voided because the hold no longer exists
 5. DNS failover: Route 53 / latency routing updated to point reservation path at new write region (TTL: 30s)
 6. Waiting room resumes issuing tokens after health checks pass on new write region
 7. Target RTO: 5 minutes
@@ -58,7 +58,7 @@ Other regions forward reservation writes to the write primary. Cross-region late
 - eu-west-1 → us-east-1: ~80ms round-trip
 - ap-south-1 → us-east-1: ~130ms round-trip
 
-This adds to the reservation path latency for non-US users. Total p99 for a user in India during a US-primary drop: ~130ms write forwarding + ~100ms Redis + ~1500ms PSP ≈ ~1.7s. This is within the < 2s target but above the < 500ms p99 target for the reservation path exclusive of PSP.
+This adds to the reservation path latency for non-US users. For a user in India during a US-primary drop, the hold step is ~130ms write forwarding + ~100ms Redis ≈ ~230ms, inside the < 500ms p99 target for the reservation (hold) step. Payment confirmation adds the PSP call (~1500ms), for ≈ 1.7s end to end, inside the < 3s p99 target for payment confirmation. The two targets are measured separately because the PSP latency is outside our control.
 
 **Mitigation options** (not in v1):
 - Regional PSP routing: users pay through a regional PSP endpoint, reducing PSP latency

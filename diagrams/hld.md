@@ -1,6 +1,6 @@
 # HLD Architecture Diagram — Walkthrough
 
-The diagram source is in [hld.mermaid](hld.mermaid). Render it at [mermaid.live](https://mermaid.live) or any Mermaid-compatible viewer (GitHub renders Mermaid natively in Markdown).
+The diagram source is in [hld.mermaid](hld.mermaid); exported copies are [hld.png](hld.png) and [hld.pdf](hld.pdf). To re-render, use [mermaid.live](https://mermaid.live) or any Mermaid-compatible viewer (GitHub renders Mermaid natively in Markdown).
 
 ---
 
@@ -23,7 +23,7 @@ All 10M users hit the same entry point: the CDN. No request goes directly to any
 
 **Virtual Waiting Room**
 
-- When a drop opens, users are queued in a Redis Sorted Set (member = user_id/session_id, score = arrival_timestamp_ms + jitter)
+- When a drop opens, users are queued in a Redis Sorted Set (member = user_id/session_id, score = arrival_timestamp_ms + jitter), sharded across 128 sorted sets so the opening burst is spread over many Redis nodes
 - The waiting room service periodically reads the next N members from the sorted set and issues them a **signed entry token** (JWT, 5-minute TTL, bound to user_id + device fingerprint)
 - N is calculated from the current reservation service capacity (derived from Kafka consumer lag and queue depth metrics)
 - Users who don't yet have an entry token see their position in the queue and a live progress indicator
@@ -44,10 +44,10 @@ All 10M users hit the same entry point: the CDN. No request goes directly to any
 
 This is the hot path. Its design is optimized for sub-100ms latency per operation:
 
-1. **Idempotency check**: Does a Redis key exist for this `idempotency_key`? If yes, return cached result immediately (no processing, no charge)
-2. **Inventory decrement**: Execute Redis Lua script — atomically checks counter > 0, decrements it, creates a TTL-based hold record. This is the single atomic operation that prevents overselling.
-3. **PSP call**: Charge the user via the external payment provider. The idempotency key is passed to the PSP — if this call times out and we retry, the PSP returns the original charge result (no double-charge).
-4. **Kafka publish**: Emit `order.created` event to Kafka. The reservation service's work is done here — it returns "confirmed" to the user.
+1. **Idempotency claim**: `SET idempotency:{key} processing NX EX 30`. If the key already holds a result, return it (no processing, no charge); if another request holds the claim, return "pending". The claim happens before any inventory is touched, so a retry can never decrement twice.
+2. **Inventory hold**: Execute the Redis Lua script — atomically checks counter > 0, decrements it, creates a TTL-based hold record and adds the hold to the expiry index. This is the single atomic operation that prevents overselling. The response to the user at this point is the reservation-path SLO (p99 < 500 ms).
+3. **PSP call** (payment confirmation, tracked separately: p99 < 3 s): Charge the user via the external payment provider. The idempotency key is passed to the PSP — if this call times out and we retry, the PSP returns the original charge result (no double-charge). A timeout pins the hold (it cannot be reaped) until reconciliation learns the outcome.
+4. **Confirm and publish**: On success the hold is confirmed (removed from the expiry index so it can never be returned to inventory), then `order.created` is published to Kafka. If the publish fails, the event goes to an outbox that reconciliation drains. The service returns "confirmed" to the user.
 
 **Circuit breakers** sit between the Reservation Service and both Redis (CB1) and the PSP (CB2). If either dependency degrades, the circuit breaker opens and returns a fast failure rather than cascading timeouts.
 
@@ -57,8 +57,8 @@ This is the hot path. Its design is optimized for sub-100ms latency per operatio
 
 **Redis Cluster** — the speed layer. Handles everything that needs to be sub-millisecond:
 - Inventory counters (the authoritative source during a drop)
-- TTL-based reservation holds (auto-expire returns inventory to pool)
-- Waiting room sorted set (10M entries fit in ~640MB RAM)
+- TTL-based reservation holds plus an expiry-index sorted set; a reaper returns unsettled, expired holds to the pool
+- Waiting room sorted sets (10M entries ≈ 640MB RAM in total, sharded across 128 keys)
 - Idempotency key index
 - Rate limit counters, session tokens
 
@@ -76,7 +76,7 @@ This is the hot path. Its design is optimized for sub-100ms latency per operatio
 **ClickHouse** — analytics store:
 - Receives data from Postgres (via replication) and Kafka (via a consumer)
 - Used for funnel analysis, error rate dashboards, reconciliation reports
-- Already in the stack at SquadStack
+- Already part of the existing stack
 
 ---
 
@@ -129,11 +129,11 @@ Under a spike, the dashboard shows: waiting room queue rising → reservation se
 
 ## Reservation State Machine
 
-See [reservation-flow.mermaid](reservation-flow.mermaid) for the state machine of a single reservation attempt.
+See [reservation-flow.mermaid](reservation-flow.mermaid) for the state machine of a single reservation attempt (exported as `reservation-flow.png` / `.pdf`).
 
 ## Key Design Invariants
 
 1. **The DB is never on the reservation hot path** — only Redis and the PSP are synchronous
 2. **Every PSP call has an idempotency key** — no double-charge even on retry
-3. **The inventory counter only moves in one direction during a reservation** — DECR on hold, INCR on release. The net change across holds + releases always equals confirmed orders.
+3. **The inventory counter only moves in one direction during a reservation** — DECR on hold, INCR on release. At any moment `counter + live holds + confirmed orders = initial inventory`; a confirmed or pinned hold is never released by the reaper.
 4. **The waiting room absorbs the spike** — the reservation service sees a metered, manageable flow even during a 250x surge

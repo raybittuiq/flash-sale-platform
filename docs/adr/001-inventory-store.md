@@ -18,7 +18,7 @@ Use **Redis as the authoritative inventory counter** during a drop, with a **Lua
 
 The Lua script:
 1. Reads the current counter
-2. If > 0: decrements it and creates a TTL-based hold record — in a single atomic operation
+2. If > 0: decrements it, creates a TTL-based hold record and adds the hold to an expiry index (a sorted set) — in a single atomic operation, and without decrementing again if the same reservation is retried
 3. If == 0: returns SOLD_OUT immediately
 
 ## Alternatives Considered
@@ -34,13 +34,13 @@ The Lua script:
 ## Consequences
 
 **Positive:**
-- Redis DECR is O(1), atomic, and handles ~100K ops/sec per node — well above the required 50K reservations/drop
+- Redis DECR is O(1), atomic, and handles ~100K ops/sec per node — well above the required ~10K reservations/sec (500K req/sec at the 50:1 read:write ratio)
 - Lua script execution is single-threaded within Redis: no race condition possible
-- TTL-based holds are a native Redis primitive; no polling required for auto-release
+- Holds carry a native Redis TTL; unpaid holds are returned by a reaper that sweeps the expiry index every ~2 seconds. Keyspace expiry events are not used for release: they can be lost and fire after the key is already gone
 - Decouples the hot write path from PostgreSQL entirely
 
 **Negative / Mitigations:**
 - Redis is now on the critical path: a Redis failure blocks all reservations. Mitigation: Redis Cluster with Multi-AZ replicas; circuit breaker with fast fail (503 to user); automated failover < 30s.
 - Counter sharding required for extreme hot keys (single item with 50K units on 8 Redis shards). Mitigation: shard-aware client library; transparent to the caller.
 - Counter must be pre-seeded before drop opens (operational step). Mitigation: automated pre-drop setup job.
-- Redis is an in-memory store: data is not as durable as PostgreSQL by default. Mitigation: RDB snapshots every 60 seconds + AOF persistence; counter can be reseeded from confirmed order count in Postgres if needed.
+- Redis is an in-memory store: data is not as durable as PostgreSQL by default. Mitigation: RDB snapshots every 60 seconds + AOF persistence; counter can be reseeded from confirmed order count in Postgres if needed. Asynchronous replication and AOF can lose the last ~1 second of decrements after a failover, so after a failover the counter is re-derived from Postgres and the PSP before token issuance resumes (ADR 006), and the Order Worker keeps a per-item sold-count guard as a final backstop.

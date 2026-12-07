@@ -28,7 +28,7 @@ This runbook covers the most common failure scenarios during or around a live fl
 | Stop all reservations | `kubectl scale deployment/reservation-service --replicas=0` | All `/reserve` calls return 503; waiting room holds users | Yes: scale back up |
 | Inventory floor | `redis-cli SET drop:{drop_id}:floor 500` | Reservations rejected when remaining < 500 (holds safety stock) | Yes: set to 0 |
 | Tighten rate limit | Update Kong rate limit plugin via Admin API (no deploy) | Halve per-user and per-IP limits | Yes: revert config |
-| Enable PSP bypass | Feature flag: `redis-cli SET ff:psp_bypass 1` | Queue payments for async processing; confirms reservation immediately | Yes: set to 0; watch for payment failure rate |
+| Enable PSP bypass | Feature flag: `redis-cli SET ff:psp_bypass 1` | Queue payments for async processing; reservation confirmed provisionally (reversed and released if the async charge fails) | Yes: set to 0; watch for payment failure rate |
 | Redirect to waiting room | CDN rule: return 302 to `/waiting-room` for all `/reserve` paths | Sends all users to waiting room; buys time | Yes: remove CDN rule |
 | CDN cache purge | Fastly/CloudFront purge for `{drop_id}` prefix | Forces fresh content from origin | N/A |
 
@@ -89,12 +89,12 @@ kubectl scale deployment/reservation-service --replicas=0
 -- How many confirmed orders exist?
 SELECT COUNT(*) FROM orders WHERE drop_id = '{drop_id}' AND status = 'confirmed';
 
--- What is the current Redis counter?
-redis-cli GET inventory:{drop_id}:{item_id}
-
--- What is initial inventory?
--- (should be in drop configuration table)
+-- What is initial inventory? (should be in the drop configuration table)
 SELECT inventory FROM drops WHERE drop_id = '{drop_id}';
+```
+```bash
+# What is the current Redis counter?
+redis-cli GET "inventory:{drop_id}:{item_id}"
 ```
 
 **Step 3: Identify how many excess sales occurred**
@@ -171,7 +171,12 @@ If found: **P0 escalation** — contact PSP and begin refund process for duplica
 **Manual action required only if**:
 - Circuit breaker doesn't close after 2 minutes → restart reservation-service pods
 - Redis Cluster doesn't elect a new primary → manually trigger failover: `redis-cli CLUSTER FAILOVER`
-- Inventory counter is lost (node holding the inventory key was the primary with no replica) → reseed: `redis-cli SET inventory:{drop_id}:{item_id} {remaining_count}`
+- Inventory counter is lost or suspect (node holding the inventory key was the primary with no replica, or it failed over and may be missing the last second of decrements) → do **not** simply `SET` a number while sales are live:
+  1. Pause the drop: `redis-cli SET drop:{drop_id}:status paused`
+  2. Wait for in-flight payments to drain (longer than the 5 s PSP timeout)
+  3. Compute `remaining = initial_inventory − confirmed_orders (Postgres) − charges the PSP shows that are not yet orders`
+  4. Reseed: `redis-cli SET "inventory:{drop_id}:{item_id}" {remaining}`
+  5. Resume: set the drop status back to `active`
 
 ---
 
@@ -207,10 +212,13 @@ If found: **P0 escalation** — contact PSP and begin refund process for duplica
 
 **Step 1: Identify stuck holds**
 ```bash
-# Find hold keys older than 12 minutes
-redis-cli SCAN 0 MATCH "hold:*" COUNT 100
-# Check TTL of each; holds with TTL > 0 and < 480s (10 min TTL - elapsed) are still valid
-# Holds with TTL = -2 (expired) but no order in Postgres = stuck
+# Expired holds the reaper has not yet returned (score = expiry unix time). A count that keeps
+# growing means the reaper is down: check and restart it first.
+redis-cli ZCOUNT "holds:{drop_id}:{item_id}" -inf "$(date +%s)"
+redis-cli ZRANGEBYSCORE "holds:{drop_id}:{item_id}" -inf "$(date +%s)" LIMIT 0 20
+
+# Holds waiting on an unknown PSP outcome are not in that index: they are hold:{drop_id}:<reservation_id>
+# keys whose value is "pending_psp". Any older than 15 minutes with no order in Postgres are stuck.
 ```
 
 **Step 2: Check Order Worker**
@@ -223,11 +231,20 @@ kubectl logs -l app=order-worker --tail=100
 - Look at dead-letter Kafka topic for failed order events
 - Replay failed events if safe (after fixing the root cause)
 
-**Step 4: Release stuck holds manually** (only if confirmed no corresponding order)
+**Step 4: Release stuck holds** (only if the PSP confirms no charge exists for the reservation)
+
+Never `INCR` the counter by hand: if the reaper or a retry also releases the same hold, the unit is counted twice and inventory is inflated. Use the same atomic, idempotent release the service uses (it removes the hold and returns the unit only if the hold is still unsettled or `pending_psp`):
 ```bash
-redis-cli INCR inventory:{drop_id}:{item_id}
-redis-cli DEL hold:{reservation_id}
+redis-cli EVAL "
+local indexed = redis.call('ZREM', KEYS[3], ARGV[1])
+local state   = redis.call('GET', KEYS[1])
+if indexed == 0 and state ~= 'pending_psp' then return 0 end
+redis.call('DEL', KEYS[1])
+redis.call('INCR', KEYS[2])
+return 1" 3 "hold:{drop_id}:{reservation_id}" "inventory:{drop_id}:{item_id}" "holds:{drop_id}:{item_id}" "{reservation_id}"
+# Returns 1 if a unit was returned, 0 if the hold was already settled (safe to run twice).
 ```
+If the PSP shows a charge exists, do the opposite: confirm the order instead of releasing.
 
 ---
 

@@ -8,8 +8,8 @@ stateDiagram-v2
 
     TokenIssued --> IdempotencyCheck : User submits reservation
     
-    IdempotencyCheck --> ReturnCached : key exists in Redis
-    IdempotencyCheck --> InventoryDecrement : key is new
+    IdempotencyCheck --> ReturnCached : key already has a result (or is in flight)
+    IdempotencyCheck --> InventoryDecrement : key claimed (SET NX)
 
     ReturnCached --> [*] : Return previous result (no recharge)
 
@@ -20,27 +20,36 @@ stateDiagram-v2
 
     HoldCreated --> PaymentPending : Hold TTL started (10 min)
 
-    PaymentPending --> PaymentFailed : PSP error / timeout
+    PaymentPending --> PaymentFailed : PSP definitive error
+    PaymentPending --> PaymentUnknown : PSP timeout (outcome unknown)
+    PaymentPending --> HoldExpired : TTL passes before PSP responds
     PaymentPending --> PaymentConfirmed : PSP returns charge_id
 
-    PaymentFailed --> HoldReleased_Fail : INCR inventory (undo decrement)
-    HoldReleased_Fail --> [*] : 402 / 500 to user; retry eligible
+    PaymentFailed --> HoldReleased_Fail : Release (INCR inventory, idempotent)
+    HoldReleased_Fail --> [*] : 402 / 500 to user, retry eligible
 
-    PaymentConfirmed --> EventPublished : Kafka order.created published
+    HoldExpired --> InventoryReleased : Reaper returns the unit
+    InventoryReleased --> [*] : User back to waiting room, any late charge is voided
+
+    PaymentUnknown --> Reconciliation : Pin hold (reaper cannot release it)
+
+    PaymentConfirmed --> HoldConfirmed : Confirm hold (cannot expire or be reaped)
+    HoldConfirmed --> EventPublished : Kafka order.created published
+    HoldConfirmed --> Reconciliation : Kafka publish failed (outbox)
     EventPublished --> OrderPersisted : Order Worker inserts to Postgres
-    EventPublished --> HoldExpired : hold TTL fires before Order Worker writes
 
-    HoldExpired --> InventoryReleased : INCR inventory
-    InventoryReleased --> Reconciliation : Reconciliation job detects orphan charge
-    Reconciliation --> OrderPersisted : Re-publish order.created event
+    Reconciliation --> HoldConfirmed : PSP shows a charge, so Confirm and re-publish
+    Reconciliation --> HoldReleased_Fail : PSP shows no charge, so Release
 
     OrderPersisted --> Confirmed : User notified (email/SMS)
     Confirmed --> [*] : Terminal success state
 
     note right of HoldCreated
         Redis Lua script (atomic):
+        if hold exists → return (retry)
         GET counter → if > 0 → DECR
-        SETEX hold:reservation_id TTL user_id
+        SETEX hold:{drop}:reservation_id TTL user_id
+        ZADD holds:{drop}:item expiry reservation_id
     end note
 
     note right of PaymentConfirmed
@@ -50,6 +59,6 @@ stateDiagram-v2
 
     note right of Reconciliation
         Runs every 5 min
-        Detects charge_id with no order
-        Auto-replays event
+        Resolves pinned (unknown) payments
+        Re-publishes outbox events
     end note

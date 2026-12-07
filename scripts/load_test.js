@@ -1,6 +1,10 @@
 /**
  * k6 Load Test Script — Flash Sale Spike Profile
  *
+ * Each virtual user does the two steps of a purchase, measured against separate targets:
+ *   POST /reserve   inventory hold          p99 < 500 ms
+ *   POST /checkout  payment confirmation    p99 < 3 s (dominated by the PSP)
+ *
  * Tests three scenarios:
  *   1. Spike: 30-second ramp to 50K VUs (mimics a drop opening)
  *   2. Soak:  2K VUs for 4 hours (steady state; catches leaks)
@@ -17,7 +21,7 @@
  *   - Set BASE_URL env var (defaults to http://localhost:8080)
  *
  * Key assertions:
- *   - p99 latency < 500ms on /reserve
+ *   - p99 latency < 500ms on /reserve (hold step) and < 3s on /checkout (payment confirmation)
  *   - Reservation success rate >= 99% (excluding expected 410 Sold Out responses)
  *   - Error rate (5xx) < 0.1%
  */
@@ -32,6 +36,7 @@ const reservationSuccessRate = new Rate("reservation_success_rate");
 const soldOutRate = new Rate("sold_out_rate");
 const serverErrorRate = new Rate("server_error_rate");
 const reservationLatency = new Trend("reservation_latency_ms", true);
+const checkoutLatency = new Trend("checkout_latency_ms", true);
 const totalReservations = new Counter("total_reservation_attempts");
 
 // ─── Configuration ───
@@ -41,6 +46,7 @@ const PROFILE = __ENV.PROFILE || "spike";
 // ─── Load profiles ───
 const PROFILES = {
   spike: {
+    startVUs: 100,
     // Ramp from 100 → 50K VUs in 30 seconds (the thundering herd moment)
     // Hold at 50K for 5 minutes (the drop window)
     // Ramp down over 2 minutes
@@ -51,6 +57,7 @@ const PROFILES = {
     ],
     thresholds: {
       "reservation_latency_ms{type:reservation}": ["p(99)<500"],
+      "checkout_latency_ms{type:checkout}": ["p(99)<3000"],
       reservation_success_rate: ["rate>0.99"],
       server_error_rate: ["rate<0.001"],
       http_req_duration: ["p(95)<1000"],
@@ -102,7 +109,7 @@ const ITEM_ID = __ENV.ITEM_ID || "item_001";
 export default function () {
   const userId = `loadtest_user_${__VU}_${__ITER}`;
   const idempotencyKey = uuidv4();
-  const paymentToken = `tok_loadtest_${__VU}`; // In production: a real PSP token
+  const paymentToken = `tok_loadtest_${__VU}`; // Use a PSP test-mode token, never a real card
 
   // ── Step 1: Check the waiting room ──
   // In a real test, this would join the waiting room queue and poll for a slot token.
@@ -124,9 +131,6 @@ export default function () {
     drop_id: DROP_ID,
     item_id: ITEM_ID,
     idempotency_key: idempotencyKey,
-    payment_token: paymentToken,
-    amount_cents: 7500,
-    currency: "USD",
   });
 
   const reserveRes = http.post(`${BASE_URL}/reserve`, reservePayload, {
@@ -166,8 +170,37 @@ export default function () {
     );
   }
 
-  // Simulate user staying on confirmation page for a moment.
+  // ── Step 3: Confirm payment for the held reservation (separate p99 < 3s target) ──
   if (isSuccess) {
+    let reservationId = null;
+    try {
+      reservationId = reserveRes.json("reservation_id");
+    } catch (e) {
+      // Non-JSON body: the check below records it as a failure.
+    }
+    const checkoutRes = http.post(
+      `${BASE_URL}/checkout`,
+      JSON.stringify({
+        reservation_id: reservationId,
+        idempotency_key: idempotencyKey,
+        payment_token: paymentToken,
+        amount_cents: 7500,
+        currency: "USD",
+      }),
+      {
+        headers: { "Content-Type": "application/json", "X-Idempotency-Key": idempotencyKey },
+        timeout: "10s",
+        tags: { type: "checkout" },
+      }
+    );
+    checkoutLatency.add(checkoutRes.timings.duration, { type: "checkout" });
+    serverErrorRate.add(checkoutRes.status >= 500);
+    check(checkoutRes, {
+      "checkout not a server error": (r) => r.status < 500,
+      "reservation_id present": () => reservationId !== null,
+    });
+
+    // Simulate user staying on confirmation page for a moment.
     sleep(1 + Math.random() * 2);
   }
 }
@@ -192,12 +225,3 @@ export function teardown(data) {
   console.log("Load test completed.");
 }
 
-// ─── Thresholds on custom metrics ───
-// These are referenced in the options object above but need to be defined here
-// for k6 to track them correctly when using trends with tags.
-export const options_extra = {
-  thresholds: {
-    "reservation_latency_ms{type:reservation}": ["p(99)<500", "p(95)<200"],
-    "http_req_duration{type:reservation}": ["p(99)<500"],
-  },
-};

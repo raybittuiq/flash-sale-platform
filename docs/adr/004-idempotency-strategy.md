@@ -20,6 +20,8 @@ Generate a **UUID idempotency key** per reservation attempt. This key is:
 5. Written to the Postgres orders table as a unique column
 6. Included in every Kafka event for the order pipeline
 
+7. Used to derive the `reservation_id` deterministically (e.g., UUIDv5), so the inventory Lua script can recognise a retry of the same reservation and skip the decrement
+
 The scope of one idempotency key is one reservation attempt for one user for one drop. If the user abandons and retries (new session), a new key is generated.
 
 ## Idempotency Check Flow

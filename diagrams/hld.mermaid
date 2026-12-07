@@ -7,7 +7,7 @@ flowchart TB
     %% ─── Edge Layer ───
     subgraph EDGE["Edge Layer"]
         CDN["CDN / Edge Cache\n(CloudFront / Fastly)\n• Catalog & event pages (60s TTL)\n• Inventory count (10s TTL)\n• Bot protection (Turnstile)"]
-        WR["Virtual Waiting Room\n• Redis Sorted Set (10M slots)\n• Issues signed entry tokens (JWT)\n• Meters flow to reservation"]
+        WR["Virtual Waiting Room\n• Redis Sorted Sets (10M slots, 128 shards)\n• Issues signed entry tokens (JWT)\n• Meters flow to reservation"]
     end
 
     %% ─── API Gateway ───

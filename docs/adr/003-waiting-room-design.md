@@ -15,6 +15,7 @@ Without traffic shaping at the edge, 10M simultaneous users hit the reservation 
 Implement a **virtual waiting room** backed by a **Redis Sorted Set**:
 - Member: `user_id:session_id` (or a device-fingerprint-based ID for pre-auth users)
 - Score: `arrival_timestamp_ms + random(0, 500)` (adds jitter within the same 500ms arrival window)
+- The room is split into **128 sorted sets** (`wr:{drop_id:n}`, n = hash(session) % 128) on a **dedicated waiting-room Redis Cluster**, separate from the inventory cluster, so write load scales with the number of primaries
 - A **slot dispatcher** runs every 100ms and issues **signed entry tokens** (JWTs) to the next N users in the sorted set, where N = estimated capacity of the reservation service at that moment
 
 Entry tokens:
@@ -36,11 +37,11 @@ Entry tokens:
 
 ## Rationale for Redis Sorted Set
 
-- `ZADD` is O(log N): 10M members → ~23 operations per insert. Redis handles ~100K ZADD/sec, so a burst of 10M arrivals takes ~100 seconds to fully enqueue. This is acceptable: users are shown their position immediately via a local estimate while the backend catches up.
+- `ZADD` is O(log N): 10M members → ~23 operations per insert. One Redis primary handles ~100K ZADD/sec, so a single key would need ~100 seconds for a 10M burst. Sharding across 128 sorted sets on ~32 primaries gives ≈3M ZADD/sec, so the burst enqueues in a few seconds. Throughput is limited by the number of primaries (each runs commands on one thread), not by the number of keys. Users are shown an estimated position immediately while the backend catches up.
 - `ZRANGE` for position lookup is O(log N + M): fast enough for 2-second polling intervals at 10M members.
 - `ZRANGE ... BYSCORE LIMIT 0 N` to retrieve next N users to admit: O(log N + N) per dispatcher tick.
-- Total memory: 10M members × 64 bytes ≈ 640 MB. Fits on a single Redis node; replicated via Redis Cluster for HA.
-- Redis Cluster supports this transparently since all waiting-room keys can be on the same hash slot (using `{drop_id}:waiting_room` as the key).
+- Total memory: 10M members × 64 bytes ≈ 640 MB, about 5 MB per shard. Replicated via Redis Cluster for HA.
+- Each shard uses its own hash tag (`wr:{drop_id:n}`), so the 128 keys land on different slots and primaries. One shared tag would pin everything to one node and bring back the ~100-second bottleneck.
 
 ## Fairness Trade-off
 
@@ -64,6 +65,6 @@ Users don't poll Redis directly (would create a read storm at 10M × every-2-sec
 - Position fairness aligns with user expectations for limited-inventory drops
 
 **Negative / Mitigations:**
-- 10M sorted set members: 640MB Redis RAM required. Mitigation: pre-allocated; Redis Cluster handles this.
+- 10M sorted set members: 640MB Redis RAM required in total. Mitigation: spread across 128 shards and a dedicated cluster sized before the drop.
 - Users who close the browser and reopen lose their position. Mitigation: position token stored in localStorage + server-side by user_id; re-join restores position for authenticated users.
 - Bot farms can join the waiting room before drop opens. Mitigation: proof-of-work challenge (Turnstile) required before position is assigned; bot detection at entry token issuance.

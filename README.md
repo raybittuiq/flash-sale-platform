@@ -1,6 +1,6 @@
 # Spike-Resilient Flash Sale & Ticketing Platform
 
-> **SDE-3 Architecture Assignment** — Technical strategy & architecture proposal for redesigning a global checkout platform to handle 250x traffic spikes without data anomalies, overselling, or double-charges.
+> Technical strategy & architecture proposal for redesigning a global checkout platform to handle 250x traffic spikes without data anomalies, overselling, or double-charges.
 
 ---
 
@@ -12,8 +12,8 @@
 - [Repository Structure](#repository-structure)
 - [Architecture Overview](#architecture-overview)
 - [How to Read This Proposal](#how-to-read-this-proposal)
-- [Running the Prototype](#running-the-prototype)
 - [Running Load Tests](#running-load-tests)
+- [Security Notes](#security-notes)
 
 ---
 
@@ -29,7 +29,7 @@ The existing platform handles ~2,000 req/sec at steady state but experiences cat
 | Users charged without receiving an order | Payment succeeded before order write; no idempotency |
 
 The redesign addresses all four failure modes while targeting:
-- **p99 < 500 ms** on the reservation path under peak load
+- **p99 < 500 ms** on the reservation (hold) step under peak load; payment confirmation is tracked separately (p99 < 3 s, dominated by the PSP)
 - **Zero overselling** — strict inventory guarantee
 - **Zero double-charges** — idempotency on every payment call
 - **99.95% availability** (< 4.4 hours downtime/year)
@@ -40,7 +40,7 @@ The redesign addresses all four failure modes while targeting:
 
 ## Assumptions
 
-Scale assumptions from the brief:
+Scale assumptions:
 - 10M concurrent users in waiting room; 50K inventory units per hot item
 - Peak read:write ratio ~50:1 (browse/availability vs. reservation/payment)
 - Spikes partially predictable (scheduled drops), partially unpredictable (viral/bot-driven)
@@ -51,6 +51,8 @@ Additional assumptions made:
 - Reservation hold TTL: **10 minutes** — long enough for payment, short enough to recycle inventory
 - Max reservation attempts per user per drop: **3** (abuse prevention)
 - PSP rate limit assumed: ~5,000 charge requests/sec globally
+- 500K req/sec peak at a 50:1 read:write ratio is roughly 490K reads and 10K reservation/payment writes per second
+- "Reservation path" p99 < 500 ms covers entry-token validation, idempotency claim and inventory hold; the PSP call is the separate payment-confirmation step
 - Target regions: 3 (us-east-1, eu-west-1, ap-south-1)
 - Each region is independently deployable; failover is active-active for reads, active-passive for writes
 - DNS-level routing via latency-based records (Route 53 / equivalent)
@@ -67,7 +69,8 @@ Additional assumptions made:
 |---|---|---|
 | Inventory counter store | Redis `DECR` with Lua script | Atomic, sub-millisecond; avoids DB hot row |
 | Queue technology | Kafka | Already operated; supports replay, ordered partitions |
-| Waiting room | Virtual queue backed by Redis sorted set (score = arrival time) | O(log N) enqueue, fair FIFO, no DB involved |
+| Waiting room | Virtual queue backed by sharded Redis sorted sets (score = arrival time + jitter) | O(log N) enqueue; throughput scales with Redis primaries (≈100K ZADD/s each), approximate FIFO, no DB involved |
+| Hold release | Expiry-index sorted set swept by a reaper; `Confirm` / `Pin` after payment | Durable and idempotent; keyspace expiry events are lossy and arrive after the key is gone |
 | Payment idempotency | UUID idempotency key per reservation, stored in Redis + sent to PSP | Prevents double-charge on retry |
 | Consistency model | Strong for inventory decrement; eventual for read counts | Covers the strict guarantees; allows cache reads for browse |
 | Multi-region write strategy | Single write-leader per drop (item-level routing); replicas read-only | Avoids split-brain on inventory; acceptable for 99.95% SLO |
@@ -94,31 +97,19 @@ flash-sale-platform/
 │   └── RUNBOOK.md                   ← Incident runbook for a live drop
 ├── diagrams/
 │   ├── hld.mermaid                  ← High-level design source
+│   ├── hld.png / hld.pdf            ← Exported HLD diagram
 │   ├── hld.md                       ← Diagram walkthrough
-│   └── reservation-flow.mermaid    ← Reservation state machine
-├── internal/
-│   ├── reservation/
-│   │   ├── service.go               ← Reservation service (prototype)
-│   │   └── service_test.go
-│   ├── inventory/
-│   │   ├── counter.go               ← Redis atomic decrement with Lua
-│   │   └── counter_test.go
-│   ├── order/
-│   │   └── publisher.go             ← Kafka order event publisher
-│   └── middleware/
-│       └── idempotency.go           ← Idempotency key middleware
-├── cmd/
-│   └── reservation-service/
-│       └── main.go
+│   ├── reservation-flow.mermaid     ← Reservation state machine
+│   └── reservation-flow.png / .pdf  ← Exported state machine
+├── pdf/                             ← PDF copies of the README, proposal, runbook, walkthrough and ADRs
 ├── scripts/
-│   └── load_test.js                 ← k6 load test script (spike profile)
+│   ├── load_test.js                 ← k6 load test script (spike / soak / stress)
+│   └── cache_warmer.sh              ← CDN pre-warm step from the runbook
 ├── iac/
 │   └── terraform/
 │       ├── main.tf                  ← Placeholder IaC structure
 │       └── variables.tf
-├── .env.example                     ← Env var template (no secrets)
-├── go.mod
-└── go.sum
+└── .env.example                     ← Env var template (no secrets)
 ```
 
 ---
@@ -126,57 +117,42 @@ flash-sale-platform/
 ## Architecture Overview
 
 ```
-Users → CDN (Edge Cache) → Virtual Waiting Room → API Gateway
-      → Reservation Service → Redis (inventory DECR)
-      → Kafka (order events) → Order Worker → PSP → DB (orders)
+Users → CDN (edge cache, bot protection) → Virtual Waiting Room → API Gateway
+      → Reservation Service → Redis (idempotency claim, atomic inventory hold)
+      → PSP (charge with idempotency key) → Kafka (order.created)
+      → Order Worker → PostgreSQL (orders, source of truth)
 ```
 
-Full diagram: [diagrams/hld.mermaid](diagrams/hld.mermaid) | Walkthrough: [diagrams/hld.md](diagrams/hld.md)
+Full diagram: source [diagrams/hld.mermaid](diagrams/hld.mermaid), exports [PNG](diagrams/hld.png) / [PDF](diagrams/hld.pdf) | Walkthrough: [diagrams/hld.md](diagrams/hld.md)
 
 ---
 
 ## How to Read This Proposal
 
-1. **Start with [docs/PROPOSAL.md](docs/PROPOSAL.md)** for the complete technical strategy covering all 6 sections of the assignment.
-2. **Read [diagrams/hld.md](diagrams/hld.md)** for a walkthrough of the architecture diagram.
+1. **Start with [docs/PROPOSAL.md](docs/PROPOSAL.md)** for the complete technical strategy: problem and goals, architecture, scalability and fault tolerance, load testing and observability, trade-offs, and the execution plan.
+2. **Read [diagrams/hld.md](diagrams/hld.md)** for a walkthrough of the architecture diagram (exported as `hld.png` / `hld.pdf`).
 3. **Browse [docs/adr/](docs/adr/)** for the trade-off reasoning behind each major decision.
 4. **Check [docs/RUNBOOK.md](docs/RUNBOOK.md)** for the live-incident procedure.
-5. **See [internal/](internal/)** for prototype Go code illustrating key design patterns.
-6. **See [scripts/load_test.js](scripts/load_test.js)** for the k6 spike test profile.
-
----
-
-## Running the Prototype
-
-```bash
-# Prerequisites: Go 1.22+, Redis running locally
-cp .env.example .env
-# Edit .env with your local Redis/Kafka addresses
-
-go mod tidy
-go test ./internal/...
-
-# Run the reservation service
-go run ./cmd/reservation-service/
-```
-
-The prototype demonstrates:
-- Atomic inventory decrement via Redis Lua script (no race condition)
-- Idempotency key generation and validation
-- Kafka event publish for order pipeline
-- TTL-based reservation hold with auto-release
+5. **See [scripts/load_test.js](scripts/load_test.js)** for the k6 spike test profile.
+6. **PDF copies** of every document are in [pdf/](pdf/).
 
 ---
 
 ## Running Load Tests
 
+This repository contains the design and its supporting scripts; there is no running service to point them at. The k6 script targets any service that exposes `/healthz`, `POST /reserve` (inventory hold) and `POST /checkout` (payment confirmation).
+
 ```bash
 # Prerequisites: k6 installed (https://k6.io/docs/get-started/installation/)
-k6 run scripts/load_test.js
+BASE_URL=https://staging.example.com k6 run scripts/load_test.js                  # spike (default)
+BASE_URL=https://staging.example.com k6 run -e PROFILE=soak scripts/load_test.js  # soak
+BASE_URL=https://staging.example.com k6 run -e PROFILE=stress scripts/load_test.js
 
 # Spike profile: ramps from 100 → 50,000 VUs in 30s, holds 5 min, ramps down
 # Outputs: p50, p95, p99 latency; reservation success rate; error rate
 ```
+
+Pre-warm the CDN before a drop with `BASE_URL=https://shop.example.com scripts/cache_warmer.sh <drop_id>`.
 
 ---
 
