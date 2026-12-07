@@ -106,8 +106,11 @@ flash-sale-platform/
 │   ├── reservation_model.py         ← Exhaustive model check of the hold / payment / failover protocol
 │   ├── order_pipeline_model.py      ← Exhaustive model check of the Kafka → Order Worker → Postgres path
 │   ├── waiting_room_model.py        ← Exhaustive model check of the waiting-room join / watermark / enter logic
+│   ├── unit_cap_model.py            ← Exhaustive model check of the one-unit-per-user rule and the active marker
+│   ├── redis_scripts_test.py        ← Runs the real Lua scripts against throwaway Redis servers (standalone and cluster mode)
 │   └── README.md                    ← What it checks and the results
 ├── scripts/
+│   ├── redis/                       ← The Redis Lua scripts: reserve, pin, confirm, release, set_psp_id
 │   ├── load_test.js                 ← k6 load test script (spike / soak / stress)
 │   └── cache_warmer.sh              ← CDN pre-warm step from the runbook
 ├── iac/

@@ -239,16 +239,10 @@ Never `INCR` the counter by hand: if the reaper or a retry also releases the sam
 Write the void tombstone **first** (so a stale or retried attempt can never confirm this reservation afterwards), wait at least the 60 s reconciliation grace period since the hold was pinned, then release:
 ```bash
 redis-cli SET "void:{drop_id}:{reservation_id}" 1 EX 86400
-redis-cli EVAL "
-local member  = ARGV[1] .. '|' .. ARGV[2]
-local indexed = redis.call('ZREM', KEYS[3], member)
-local pinned  = redis.call('ZREM', KEYS[4], member)
-if indexed == 0 and pinned == 0 then return 0 end
-redis.call('DEL', KEYS[1])
-if redis.call('GET', KEYS[5]) == ARGV[1] then redis.call('DEL', KEYS[5]) end
-redis.call('INCR', KEYS[2])
-return 1" 5 "hold:{drop_id}:{reservation_id}" "inventory:{drop_id}:{item_id}" "holds:{drop_id}:{item_id}" "pinned:{drop_id}:{item_id}" "active:{drop_id}:{user_id}" "{reservation_id}" "{user_id}"
-# Returns 1 if a unit was returned, 0 if the hold was already settled (safe to run twice).
+redis-cli --eval scripts/redis/release.lua \
+  "hold:{drop_id}:{reservation_id}" "inventory:{drop_id}:{item_id}" "holds:{drop_id}:{item_id}" \
+  "pinned:{drop_id}:{item_id}" "active:{drop_id}:{user_id}" , "{reservation_id}" "{user_id}"
+# Returns {1,"RELEASED"} if a unit was returned, {0,"ALREADY_SETTLED"} if the hold was already settled (safe to run twice).
 ```
 If the PSP shows a charge exists, do the opposite: confirm the order instead of releasing.
 

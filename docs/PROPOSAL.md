@@ -135,25 +135,27 @@ For inventory count reads (the "X remaining" display), the API gateway coalesces
 **Atomic Decrement via Redis Lua Script**
 
 ```lua
--- reserve.lua  (all keys share the {drop_id} hash tag, so they live in one Redis Cluster slot)
--- KEYS[1] = "inventory:{drop_id}:item_id"    counter
--- KEYS[2] = "hold:{drop_id}:reservation_id"  hold record, a HASH {user, state, psp_id, pinned_at}
--- KEYS[3] = "holds:{drop_id}:item_id"        expiry index (sorted set; member = "reservation_id|user_id", score = unix expiry time)
--- KEYS[4] = "drop:{drop_id}:floor"           optional safety-stock floor (kill switch); absent = 0
--- KEYS[5] = "void:{drop_id}:reservation_id"  tombstone written when a charge was voided
--- KEYS[6] = "active:{drop_id}:user_id"       the user's current reservation (one unit per user per drop)
--- ARGV    = ttl_seconds (600), user_id, reservation_id   (expiry is computed from Redis TIME, so pod clock skew cannot change a hold)
+-- reserve.lua: atomically take one unit and create the hold. All keys share the {drop_id} hash tag, so
+-- they live in one Redis Cluster slot.
+-- KEYS[1] inventory:{drop_id}:item_id     counter
+-- KEYS[2] hold:{drop_id}:reservation_id   hold record, a HASH {user, state, psp_id, pinned_at}
+-- KEYS[3] holds:{drop_id}:item_id         expiry index (sorted set; member "reservation_id|user_id", score = unix expiry)
+-- KEYS[4] drop:{drop_id}:floor            optional safety-stock floor (kill switch); absent = 0
+-- KEYS[5] void:{drop_id}:reservation_id   tombstone written when a charge was voided
+-- KEYS[6] active:{drop_id}:user_id        the user's current reservation (one unit per user per drop)
+-- ARGV[1] hold seconds (600)   ARGV[2] user_id   ARGV[3] reservation_id
+-- Returns {1,"OK"} | {1,"ALREADY_HELD"} | {0,"VOIDED"} | {0,"LIMIT",active_reservation_id} | {0,"SOLD_OUT"}
 if redis.call('EXISTS', KEYS[5]) == 1 then
-    return {0, "VOIDED"}         -- this reservation's charge was voided: caller must use a new idempotency key
+    return {0, "VOIDED"}
 end
 local member = ARGV[3] .. '|' .. ARGV[2]
 if redis.call('EXISTS', KEYS[2]) == 1 or redis.call('ZSCORE', KEYS[3], member) then
-    return {1, "ALREADY_HELD"}   -- retry of the same reservation: never decrement twice
+    return {1, "ALREADY_HELD"}
 end
 
 local active = redis.call('GET', KEYS[6])
 if active and active ~= ARGV[3] then
-    return {0, "LIMIT", active}  -- this user already holds, or has bought, a unit: the caller returns that existing reservation
+    return {0, "LIMIT", active}
 end
 
 local count = tonumber(redis.call('GET', KEYS[1]))
@@ -164,7 +166,7 @@ end
 
 redis.call('DECR', KEYS[1])
 redis.call('HSET', KEYS[2], 'user', ARGV[2], 'state', 'held')
-redis.call('EXPIRE', KEYS[2], tonumber(ARGV[1]) + 120)   -- the key outlives the index score: only the reaper releases
+redis.call('EXPIRE', KEYS[2], tonumber(ARGV[1]) + 120) -- outlives the index score: only the reaper releases
 redis.call('SET', KEYS[6], ARGV[3], 'EX', 86400)
 redis.call('ZADD', KEYS[3], redis.call('TIME')[1] + tonumber(ARGV[1]), member)
 return {1, "OK"}
@@ -184,8 +186,9 @@ This runs as a single atomic operation in Redis. No race condition is possible �
 
 **TTL-Based Holds and Release**
 
-- A **reaper** runs every 500 ms and, for every hold it returns, also clears that user's `active` marker. The user comes from the index member (`reservation_id|user_id`), so the marker is cleared even if the hold key has already expired because the reaper was down, and only if it still equals that reservation_id. It addresses hold and `active` keys by name rather than through `KEYS`, which works because every key shares the `{drop_id}` slot (a Redis Functions version would declare them).
-- The reaper details: One Lua script takes up to 2,000 expired entries from the expiry index (a few milliseconds of Redis time), deletes their hold keys and increments the counter once per entry — about 4,000 units/sec. A hold that is never paid for therefore returns to inventory within TTL + ~1 s, and even if all 50K holds expire together they drain in ~13 s. Confirmed and pinned holds are no longer in the index, so they are never returned.
+- A **reaper** worker runs every 500 ms. It reads up to 2,000 expired members from the expiry index (`ZRANGEBYSCORE holds:{drop_id}:item_id -inf <Redis TIME> LIMIT 0 2000`) and sends one `release.lua` call per member, pipelined. `release.lua` declares every key it touches (hold, counter, both indexes, the user's `active` marker), so nothing is accessed by name behind Redis's back and the scripts are safe under Redis Cluster key routing and ACLs. The user comes from the index member (`reservation_id|user_id`), so the `active` marker is cleared even if the hold key already expired because the reaper was down, and only if it still equals that reservation_id. Each call is a short atomic step, so the sweep interleaves with live traffic instead of blocking the primary for one long script.
+- Throughput and bounds: 2,000 releases per 500 ms is about 4,000 units/sec. A hold that is never paid for returns to inventory within TTL + ~1 s, and even if all 50K holds expire together they drain in ~13 s. Confirmed and pinned holds are never in the expiry index, so the reaper cannot return them, and a release racing a pin or confirm is harmless because `release.lua` acts only while the member is still in the expiry or pinned index.
+- The scripts (`reserve`, `pin`, `confirm`, `release`, `set_psp_id`) are in `scripts/redis/`, each with its KEYS and ARGV documented in its header, and `verification/redis_scripts_test.py` runs them against real Redis servers (standalone and cluster mode), including a mutation check that the tests catch each deliberate break.
 - Redis keyspace `expired` notifications are deliberately **not** used: they are fire-and-forget (lost if the consumer is down), and by the time one fires the hold key is already gone, so a release has nothing left to check for idempotency. The sorted-set index is durable and can be re-swept at any time.
 - The reservation service also explicitly releases on definitive payment failure, so units return immediately instead of waiting for the reaper.
 - A periodic reconciliation job (every 5 minutes) cross-checks: holds in Redis vs. confirmed orders in Postgres vs. inventory counter — alerts on any discrepancy.

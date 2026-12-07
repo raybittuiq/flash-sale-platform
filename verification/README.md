@@ -82,3 +82,25 @@ Checked in every state: no ticket is issued with a score at or below the waterma
 | Without `user_once` | One user mints two tokens by holding two tickets |
 
 None of the three models covers multi-region routing, the edge or real throughput; those rest on the arithmetic in `docs/PROPOSAL.md` section 3.9 and need load tests.
+
+## Unit-cap model
+
+`unit_cap_model.py` models the one-unit-per-user rule: two users, each able to reserve under two different idempotency keys, with the `active` marker, the reaper being down so a hold key expires natively, a pinned hold, and a failover re-seed. Checked in every state: conservation, at most one live reservation per user, and (when nothing is in flight) no `active` marker pointing at a reservation that is gone and no live reservation without its marker.
+
+```
+python3 verification/unit_cap_model.py <units> <users> <flags>      # flags: member_user, reseed_active
+```
+
+| Design | Result |
+|---|---|
+| `member_user,reseed_active` (adopted), 2 and 3 units | No violations |
+| Reaper learns the user only from the hold key | A stranded marker: the hold key expires, the reaper returns the unit but cannot clear `active`, and the user is locked out |
+| Failover re-seed does not restore markers | A user with a confirmed unit reserves a second one |
+
+## Lua scripts against real Redis
+
+`redis_scripts_test.py` starts throwaway `redis-server` processes on private ports (it never touches another Redis), runs the scripts in `scripts/redis/` in standalone and single-node cluster mode, and checks each documented behaviour: reserve, retry, `LIMIT`, `VOIDED`, floor and sold-out, pin, confirm, release and reaper idempotency, a reaper sweep when the hold key has already expired, hash-tag slot sharing (and the `CROSSSLOT` error when keys do not share a tag), and a 3,000-operation randomized check that conservation and one-unit-per-user hold. Each of five deliberate breaks of the scripts (ignoring an index entry whose hold key expired, not clearing the active marker, ignoring the tombstone, releasing without the index check, pin not leaving the expiry index) is caught by the suite.
+
+```
+python3 verification/redis_scripts_test.py
+```
