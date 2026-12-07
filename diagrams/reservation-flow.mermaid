@@ -13,10 +13,13 @@ stateDiagram-v2
 
     ReturnCached --> [*] : Return previous result (no recharge)
 
-    InventoryDecrement --> SoldOut : Redis counter == 0
+    InventoryDecrement --> SoldOut : counter at or below the floor (0 unless the floor kill switch is set)
     InventoryDecrement --> HoldCreated : Redis DECR succeeded (atomic)
 
     SoldOut --> [*] : 410 Gone
+
+    InventoryDecrement --> Refused : LIMIT (user already holds a unit) or VOIDED (charge was refunded)
+    Refused --> [*] : 409, existing reservation returned for LIMIT
 
     HoldCreated --> HoldExpired : Hold passes expiry before checkout starts
     HoldCreated --> PaymentPending : Checkout starts, hold is pinned before the PSP call
@@ -26,7 +29,7 @@ stateDiagram-v2
     PaymentPending --> Reconciliation : Pod crash or stall, hold stays pinned
     PaymentPending --> PaymentConfirmed : PSP returns charge_id
 
-    PaymentFailed --> HoldReleased_Fail : Release (INCR inventory, idempotent)
+    PaymentFailed --> HoldReleased_Fail : Release (INCR inventory, clear active marker, idempotent)
     HoldReleased_Fail --> [*] : 402 / 500 to user, retry eligible
 
     HoldExpired --> InventoryReleased : Reaper returns the unit
@@ -47,10 +50,12 @@ stateDiagram-v2
 
     note right of HoldCreated
         Redis Lua script (atomic):
-        if hold exists → return (retry)
+        if tombstone → VOIDED
+        if hold or index entry exists → ALREADY_HELD (retry)
+        if user has another active reservation → LIMIT
         GET counter → if > 0 → DECR
-        SETEX hold:{drop}:reservation_id TTL user_id
-        ZADD holds:{drop}:item expiry reservation_id
+        HSET hold:{drop}:reservation_id user, state=held
+        ZADD holds:{drop}:item expiry (reservation_id|user_id)
     end note
 
     note right of PaymentConfirmed

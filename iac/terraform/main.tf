@@ -67,15 +67,15 @@ data "aws_subnets" "private" {
 #
 #   node_groups = {
 #     reservation_service = {
-#       desired_size = 10
-#       min_size     = 2
+#       desired_size = 50
+#       min_size     = 50   # peak-hour floor; 20 off-peak is not modelled here
 #       max_size     = 500  # pre-warmed ceiling for 250x spike
 #       instance_types = ["c6i.xlarge"]
 #     }
 #     order_worker = {
-#       desired_size = 5
-#       min_size     = 2
-#       max_size     = 100
+#       desired_size = 10
+#       min_size     = 10
+#       max_size     = 64   # one consumer per partition at most
 #       instance_types = ["m6i.large"]
 #     }
 #   }
@@ -162,6 +162,21 @@ resource "aws_elasticache_subnet_group" "main" {
 }
 
 # ─── MSK (Managed Kafka) ───
+# Broker settings the design relies on: ADR 002 assumes replication factor 3, min.insync.replicas=2
+# (with producer acks=all) and 7-day retention; these are set here rather than left to defaults.
+resource "aws_msk_configuration" "orders" {
+  name           = "${var.project_name}-${var.environment}-orders"
+  kafka_versions = ["3.6.0"]
+
+  server_properties = <<-PROPS
+    default.replication.factor=3
+    min.insync.replicas=2
+    auto.create.topics.enable=false
+    unclean.leader.election.enable=false
+    log.retention.hours=168
+  PROPS
+}
+
 resource "aws_msk_cluster" "orders" {
   cluster_name           = "${var.project_name}-${var.environment}-orders"
   kafka_version          = "3.6.0"
@@ -176,6 +191,11 @@ resource "aws_msk_cluster" "orders" {
       }
     }
     security_groups = [aws_security_group.kafka.id]
+  }
+
+  configuration_info {
+    arn      = aws_msk_configuration.orders.arn
+    revision = aws_msk_configuration.orders.latest_revision
   }
 
   encryption_info {
@@ -276,6 +296,24 @@ resource "aws_security_group" "kafka" {
     protocol        = "tcp"
     description     = "Kafka (TLS only) from EKS nodes"
     security_groups = [var.app_security_group_id]
+  }
+
+  # Broker-to-broker replication. Terraform removes the default allow-all egress rule, so the
+  # brokers need an explicit self ingress and egress or they cannot replicate.
+  ingress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    description = "Broker to broker"
+    self        = true
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    description = "Broker to broker"
+    self        = true
   }
 
   tags = local.common_tags

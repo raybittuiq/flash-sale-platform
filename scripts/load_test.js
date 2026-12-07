@@ -4,8 +4,9 @@
  * LOAD IS A REQUEST RATE, NOT A VU COUNT. TARGET_RPS is the total HTTP request rate for THIS k6
  * instance, split between two scenarios in the brief's 50:1 read:write proportion:
  *
- *   browse    GET /items/{id}/count            ~96% of requests  (reads, CDN-cacheable)
- *   purchase  POST /reserve then POST /checkout  ~4% of requests (two writes per purchase)
+ *   browse    GET /items/{id}/count              50/51 (~98%) of requests: reads, CDN-cacheable
+ *   purchase  POST /reserve then POST /checkout  1/51 (~2%) of requests: two writes per purchase,
+ *             so purchases start at ~1% of the request rate
  *
  * One k6 instance sustains roughly 5-10K req/sec, so the 500K req/sec peak runs distributed
  * (about 100 instances, e.g. the k6 operator), each started with the same settings.
@@ -14,7 +15,7 @@
  * (/checkout) p99 < 3 s (dominated by the PSP).
  *
  * Outcomes:
- *   - 201 / 202 / 410 (sold out) / 429 (rate limited) are correct outcomes.
+ *   - 201 / 202 / 409 (LIMIT or VOIDED) / 410 (sold out) / 429 (rate limited) are correct outcomes.
  *   - 503 with Retry-After is deliberate load shedding, tracked separately, not an error.
  *   - 500 / 502 / 504 are errors.
  *
@@ -22,7 +23,7 @@
  *   k6 run scripts/load_test.js                      # spike (default)
  *   k6 run -e PROFILE=soak INSTANCES=1 scripts/load_test.js
  *   k6 run -e PROFILE=stress scripts/load_test.js
- *   k6 run -e TARGET_RPS=8000 -e BASE_URL=https://staging.example.com scripts/load_test.js
+ *   k6 run -e TARGET_RPS=8000 -e INSTANCE_ID=3 -e BASE_URL=https://staging.example.com scripts/load_test.js
  *
  * Notes:
  *   - Run against staging with PSP test-mode tokens only.
@@ -52,7 +53,8 @@ const TARGET_RPS = Number(__ENV.TARGET_RPS || 5000); // total requests/sec for T
 const INSTANCES = Number(__ENV.INSTANCES || 1); // used by the soak profile to split a fixed total
 const DROP_ID = __ENV.DROP_ID || "drop_loadtest_001";
 const ITEM_ID = __ENV.ITEM_ID || "item_001";
-const ENTRY_TOKEN = __ENV.ENTRY_TOKEN || "";
+const ENTRY_TOKEN = __ENV.ENTRY_TOKEN || ""; // one token = one user: for single-user smoke runs only
+const INSTANCE_ID = __ENV.INSTANCE_ID || "0"; // distinct per k6 instance so user IDs never collide across instances
 
 // 50:1 read:write by request count. A purchase is two write requests (reserve, checkout), so
 // writes are total/51 of all requests and purchases start at half that rate.
@@ -160,7 +162,7 @@ export function browse() {
 
 // ─── Write traffic: hold, then pay ───
 export function purchase() {
-  const userId = `loadtest_user_${__VU}_${__ITER}`;
+  const userId = `loadtest_user_${INSTANCE_ID}_${__VU}_${__ITER}`;
   const idempotencyKey = uuidv4();
   const paymentToken = `tok_loadtest_${__VU}`; // use a PSP test-mode token, never a real card
 
@@ -174,10 +176,11 @@ export function purchase() {
 
   const held = reserveRes.status === 201;
   const soldOut = reserveRes.status === 410;
-  const expected = held || soldOut || reserveRes.status === 202 || reserveRes.status === 429;
+  const refused = reserveRes.status === 409; // LIMIT or VOIDED: a correct rejection, not a failure
+  const expected = held || soldOut || refused || reserveRes.status === 202 || reserveRes.status === 429;
   const { isShed, isError } = classify(reserveRes);
   // The SLI excludes correct rejections (sold out, rate limited) and deliberate shedding.
-  if (!(soldOut || reserveRes.status === 429 || isShed)) {
+  if (!(soldOut || refused || reserveRes.status === 429 || isShed)) {
     reservationSuccessRate.add(held || reserveRes.status === 202);
   }
   soldOutRate.add(soldOut);

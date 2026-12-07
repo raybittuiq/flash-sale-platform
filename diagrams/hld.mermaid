@@ -7,7 +7,7 @@ flowchart TB
     %% ─── Edge Layer ───
     subgraph EDGE["Edge Layer"]
         CDN["CDN / Edge Cache\n(CloudFront / Fastly)\n• Catalog & event pages (60s TTL)\n• Inventory count (10s TTL)\n• Bot protection (Turnstile)"]
-        WR["Virtual Waiting Room\n• Join: ZADD NX, signed ticket\n• Status polls served from CDN\n• Enter: mints entry token (JWT)\n• Admission = min(capacity, PSP cap)"]
+        WR["Virtual Waiting Room\n• Join: ZADD NX, signed ticket\n• Status polls served from CDN\n• Enter: mints entry token (JWT)\n• Admission = min(capacity, PSP cap),\n  bounded by inventory and Kafka lag"]
     end
 
     %% ─── API Gateway ───
@@ -24,7 +24,7 @@ flowchart TB
 
     %% ─── Data Stores ───
     subgraph STORES["Data Stores"]
-        REDIS["Inventory Redis Cluster\n• Counters + holds (atomic Lua)\n• Hold expiry index\n• Idempotency keys\n• Rate limit counters\n• Session tokens"]
+        REDIS["Inventory Redis Cluster\n• Counters + holds (atomic Lua)\n• Hold expiry index\n• Idempotency keys\n• Pinned-hold index"]
         WRREDIS["Waiting-Room Redis Cluster\n• 128 sorted sets, 24 primaries\n• ~1.5 GB for 10M users\n• Separate from inventory"]
         PG["PostgreSQL\n(RDS Multi-AZ)\n• Orders (source of truth)\n• Payment records\n• Partitioned by drop_id"]
         KAFKA["Kafka\n• order.created\n• order.confirmed\n64 partitions, keyed by user_id"]

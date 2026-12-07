@@ -105,6 +105,7 @@ flash-sale-platform/
 ├── verification/
 │   ├── reservation_model.py         ← Exhaustive model check of the hold / payment / failover protocol
 │   ├── order_pipeline_model.py      ← Exhaustive model check of the Kafka → Order Worker → Postgres path
+│   ├── waiting_room_model.py        ← Exhaustive model check of the waiting-room join / watermark / enter logic
 │   └── README.md                    ← What it checks and the results
 ├── scripts/
 │   ├── load_test.js                 ← k6 load test script (spike / soak / stress)
@@ -145,7 +146,7 @@ Full diagram: source [diagrams/hld.mermaid](diagrams/hld.mermaid), exports [PNG]
 
 ## Running Load Tests
 
-This repository contains the design and its supporting scripts; there is no running service to point them at. The k6 script targets any service that exposes `/healthz`, `POST /reserve` (inventory hold) and `POST /checkout` (payment confirmation).
+This repository contains the design and its supporting scripts; there is no running service to point them at. The k6 script targets any service that exposes `GET /items/{id}/count`, `POST /reserve` (inventory hold) and `POST /checkout` (payment confirmation). Give each instance a distinct `INSTANCE_ID` so simulated user IDs do not collide.
 
 ```bash
 # Prerequisites: k6 installed (https://k6.io/docs/get-started/installation/)

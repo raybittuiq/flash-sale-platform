@@ -46,7 +46,7 @@ Stripe, Braintree, and Adyen all support idempotency keys on charge requests (`I
 
 Behavior: if a PSP call times out and we retry with the same key, the PSP returns the original charge result (success or failure). No new charge is created. This is the contractual guarantee from the PSP.
 
-If the PSP does not support idempotency keys: we fall back to querying the PSP for charge status by our `reservation_id` metadata before retrying.
+Most PSPs offer no "look up by idempotency key" call, and searching by metadata is only eventually consistent, so neither is relied on: the payment is created and confirmed in one idempotent call, its PSP-side ID is stored in the hold and in Postgres, and every later check retrieves by that ID. If the ID is lost in a crash, repeating the same idempotent call returns the original payment.
 
 ## Order Worker Idempotency
 
@@ -80,4 +80,4 @@ If the conflict fires, the row already exists — the event is a duplicate and i
 **Negative / Mitigations:**
 - Client-side key generation requires the frontend to persist the key across retries. Mitigation: `localStorage` with a session-scoped key; server also stores it and can return it to a re-authenticated user.
 - 24-hour Redis TTL means keys expire. Mitigation: Postgres `idempotency_key` column is permanent; for events older than 24 hours, the DB check is authoritative.
-- Key collision (UUID4): probability of collision across 50K reservations per drop is astronomically small (~10^-32). Not a practical concern.
+- Key collision (UUID4): probability of collision across 50K reservations per drop is astronomically small (~10^-28 by the birthday bound for 50K random 122-bit values; keys are also scoped per user, so lower still). Not a practical concern.

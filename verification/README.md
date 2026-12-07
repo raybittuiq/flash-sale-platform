@@ -44,7 +44,7 @@ Adopted design: `pinfirst,markers,recon_first,voidmark,keeptomb,idxcheck,quiet`,
 
 The terminal check also fails any user who observed a successful payment but ended refunded without a unit.
 
-Not modeled here: the per-user unit cap (`active` marker), the 120 s key-TTL margin, PSP outage pin storms, multiple drops, or Redis-side script atomicity (assumed).
+Not modeled here, and so supported only by reasoning: the per-user unit cap (`active` marker) and a user retrying with a new idempotency key after a release or void (the model has one reservation identity per user, which makes its tombstone stricter than the design); the hold-hash schema and the pinned index; the 120 s key-TTL margin; PSP outage pin storms; multiple drops; and Redis-side script atomicity (assumed). Reconciliation is given exact knowledge of whether a charge exists. The design justifies that by recovering a lost PSP ID with the same idempotent create-and-confirm call and cancelling any payment that has not succeeded, but that recovery step is not itself modeled. Failover happens once, at quiescence.
 
 ## Order pipeline model
 
@@ -61,3 +61,24 @@ Flags: `count_new` (the guard counts rows actually inserted), `tomb_txn` (a refu
 | Guard counts events in the batch (`n` = batch size) | `sold` drifts above the real order count after a duplicate event |
 | Guard counts inserted rows, refusal recorded only when the refund runs | A consumer crash before the offset commit refunds the same reservation twice |
 | `count_new,tomb_txn` (adopted) | No violations (1 unit/2 reservations, 1/3, 2/3) |
+
+## Waiting-room model
+
+`waiting_room_model.py` models join (a score from Redis `TIME`, clamped above the shard's watermark copy, stored with `ZADD NX`, ticket carrying the stored score), the dispatcher advancing the watermark and copying it to the shards, `enter` (one token per ticket and per user), a ticket being copied to another user, and a waiting-room Redis failover that loses the sorted sets, the watermark copies and the dedupe markers.
+
+```
+python3 verification/waiting_room_model.py <users> <time_horizon> <flags>
+```
+
+Flags: `refuse_nowm` (the join script refuses while the shard has no watermark copy), `tkt_once` (`ticket_used` marker), `user_once` (`entered` marker).
+
+Checked in every state: no ticket is issued with a score at or below the watermark; no token is minted for a score above it; and, before any failover, at most one token per ticket and per user. After a failover the dedupe markers are lost, so duplicate tokens are possible; the per-user unit cap (`active` marker) in the inventory cluster bounds the damage, which is why that property is asserted only before a failover.
+
+| Design | Result |
+|---|---|
+| As first documented (no refusal while the watermark copy is missing) | Queue jump: right after a failover a join is scored at the watermark and admitted instantly |
+| `refuse_nowm,tkt_once,user_once` (adopted), 2 users / horizon 4 and 3 users / horizon 3 | No violations |
+| Without `tkt_once` | A copied ticket mints a second token |
+| Without `user_once` | One user mints two tokens by holding two tickets |
+
+None of the three models covers multi-region routing, the edge or real throughput; those rest on the arithmetic in `docs/PROPOSAL.md` section 3.9 and need load tests.

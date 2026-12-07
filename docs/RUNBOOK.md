@@ -176,7 +176,7 @@ If found: **P0 escalation** — contact PSP and begin refund process for duplica
   1. Pause the drop: `redis-cli SET drop:{drop_id}:status paused`
   2. Wait for in-flight payments to drain (longer than the 5 s PSP timeout)
   3. Run reconciliation to completion (resolve pinned holds, void orphan charges), then compute `remaining = initial_inventory − non-voided PSP charges`
-  4. Reseed: `redis-cli SET "inventory:{drop_id}:{item_id}" {remaining}` and recreate a `confirmed` hold marker (`hold:{drop_id}:{reservation_id}` = `confirmed`, 24 h TTL) for the reservation behind every non-voided charge, otherwise a paid user's retry is told SOLD_OUT
+  4. Reseed: `redis-cli SET "inventory:{drop_id}:{item_id}" {remaining}` and recreate a `confirmed` hold marker (`hold:{drop_id}:{reservation_id}`, a hash with `state` = `confirmed`, 24 h TTL) for the reservation behind every non-voided charge, plus an `active:{drop_id}:{user_id}` marker for each of those users, and re-apply the floor (`drop:{drop_id}:floor`) from configuration; otherwise a paid user's retry is told SOLD_OUT or can buy a second unit
   5. Resume: set the drop status back to `active`
 
 ---
@@ -218,8 +218,9 @@ If found: **P0 escalation** — contact PSP and begin refund process for duplica
 redis-cli ZCOUNT "holds:{drop_id}:{item_id}" -inf "$(date +%s)"
 redis-cli ZRANGEBYSCORE "holds:{drop_id}:{item_id}" -inf "$(date +%s)" LIMIT 0 20
 
-# Holds waiting on an unknown PSP outcome are not in that index: they are hold:{drop_id}:<reservation_id>
-# keys whose value is "pending_psp". Any older than 5 minutes with no order in Postgres are stuck.
+# Holds waiting on an unknown PSP outcome are in the pinned index, scored by pin time (never scan the keyspace).
+# Any pinned more than 5 minutes ago with no order in Postgres are stuck:
+redis-cli ZRANGEBYSCORE "pinned:{drop_id}:{item_id}" -inf "$(( $(date +%s) - 300 ))" LIMIT 0 20
 ```
 
 **Step 2: Check Order Worker**
@@ -234,17 +235,19 @@ kubectl logs -l app=order-worker --tail=100
 
 **Step 4: Release stuck holds** (only if the PSP confirms no charge exists for the reservation)
 
-Never `INCR` the counter by hand: if the reaper or a retry also releases the same hold, the unit is counted twice and inventory is inflated. Use the same atomic, idempotent release the service uses (it removes the hold and returns the unit only if the hold is still unsettled or `pending_psp`):
+Never `INCR` the counter by hand: if the reaper or a retry also releases the same hold, the unit is counted twice and inventory is inflated. Use the same atomic, idempotent release the service uses (it returns the unit only if the hold is still in the expiry index or the pinned index, and it clears the user's `active` marker):
 Write the void tombstone **first** (so a stale or retried attempt can never confirm this reservation afterwards), wait at least the 60 s reconciliation grace period since the hold was pinned, then release:
 ```bash
 redis-cli SET "void:{drop_id}:{reservation_id}" 1 EX 86400
 redis-cli EVAL "
-local indexed = redis.call('ZREM', KEYS[3], ARGV[1])
-local state   = redis.call('GET', KEYS[1])
-if indexed == 0 and state ~= 'pending_psp' then return 0 end
+local member  = ARGV[1] .. '|' .. ARGV[2]
+local indexed = redis.call('ZREM', KEYS[3], member)
+local pinned  = redis.call('ZREM', KEYS[4], member)
+if indexed == 0 and pinned == 0 then return 0 end
 redis.call('DEL', KEYS[1])
+if redis.call('GET', KEYS[5]) == ARGV[1] then redis.call('DEL', KEYS[5]) end
 redis.call('INCR', KEYS[2])
-return 1" 3 "hold:{drop_id}:{reservation_id}" "inventory:{drop_id}:{item_id}" "holds:{drop_id}:{item_id}" "{reservation_id}"
+return 1" 5 "hold:{drop_id}:{reservation_id}" "inventory:{drop_id}:{item_id}" "holds:{drop_id}:{item_id}" "pinned:{drop_id}:{item_id}" "active:{drop_id}:{user_id}" "{reservation_id}" "{user_id}"
 # Returns 1 if a unit was returned, 0 if the hold was already settled (safe to run twice).
 ```
 If the PSP shows a charge exists, do the opposite: confirm the order instead of releasing.

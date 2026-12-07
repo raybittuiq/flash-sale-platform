@@ -36,7 +36,7 @@ The Lua script:
 **Positive:**
 - Redis DECR is O(1), atomic, and handles ~100K ops/sec per node — well above the required ~10K reservations/sec (500K req/sec at the 50:1 read:write ratio)
 - Lua script execution is single-threaded within Redis: no race condition possible
-- Holds carry a native Redis TTL; unpaid holds are returned by a reaper that sweeps the expiry index every 500 ms (up to 2,000 per sweep). Keyspace expiry events are not used for release: they can be lost and fire after the key is already gone
+- Hold keys carry a Redis TTL only as a cleanup safety net (120 s past the nominal hold), and the reaper identifies the user from the index member rather than the key; unpaid holds are returned by a reaper that sweeps the expiry index every 500 ms (up to 2,000 per sweep). Keyspace expiry events are not used for release: they can be lost and fire after the key is already gone
 - Decouples the hot write path from PostgreSQL entirely
 
 **Negative / Mitigations:**
