@@ -1,6 +1,6 @@
 # Protocol model check
 
-`reservation_model.py` is an exhaustive model of the reservation protocol in `docs/PROPOSAL.md` (sections 2.3, 3.6, 3.7): attempts with retries and crashes, PSP outcomes including timeouts and late charges, the reaper, claim expiry, reconciliation and one Redis failover. It explores every interleaving and checks, in every reachable state, that
+`reservation_model.py` is an exhaustive model of the reservation protocol in `docs/PROPOSAL.md` (sections 2.3, 3.6, 3.7, detailed in `docs/APPENDIX-protocol-details.md` A.2 to A.4): attempts with retries and crashes, PSP outcomes including timeouts and late charges, the reaper, claim expiry, reconciliation and one Redis failover. It explores every interleaving and checks, in every reachable state, that
 
 - the counter plus held units always equals the inventory, and never goes negative;
 - confirmed units never exceed inventory (no oversell);

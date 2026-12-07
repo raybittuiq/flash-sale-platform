@@ -4,6 +4,22 @@
 
 ---
 
+## The Design in 60 Seconds
+
+![High-level design](diagrams/hld.png)
+
+1. **Shape the traffic first.** A CDN absorbs reads and a virtual waiting room queues users, admitting them at the rate the backend and the payment provider can sustain.
+2. **Inventory is an atomic counter in Redis, not a database row.** Reserving a unit is one atomic decrement plus a TTL hold: no race, no hot row, no overselling.
+3. **Pay with the hold pinned.** The unit cannot be resold mid-payment. Success confirms it, failure releases it, and an abandoned hold expires and returns.
+4. **Idempotency everywhere.** Purchases, payment calls and order inserts are all safe to retry, so there are no double charges.
+5. **Persist asynchronously.** Kafka feeds idempotent order workers that write to Postgres, the source of truth, and a reconciliation job repairs any drift.
+6. **Protect every dependency.** Timeouts, circuit breakers, bulkheads, jittered retries and load shedding, with autoscaling and pre-warmed capacity.
+7. **Consistency where it matters.** One write region per drop, Multi-AZ everywhere, and a failover that is pause, reconcile, re-seed.
+
+The binding constraint is the payment provider, not our own stack (capacity check in the proposal, section 3.9).
+
+---
+
 ## Table of Contents
 
 - [Problem Summary](#problem-summary)
@@ -86,7 +102,8 @@ Full rationale for each in [docs/adr/](docs/adr/).
 flash-sale-platform/
 ├── README.md                        ← You are here
 ├── docs/
-│   ├── PROPOSAL.md                  ← Full technical strategy (sections 1–6)
+│   ├── PROPOSAL.md                  ← Full technical strategy (sections 1–6), starting with a one-page summary
+│   ├── APPENDIX-protocol-details.md ← Implementation-level detail behind sections 2.2, 2.3, 3.6, 3.7
 │   ├── adr/
 │   │   ├── 001-inventory-store.md
 │   │   ├── 002-queue-choice.md
@@ -99,7 +116,9 @@ flash-sale-platform/
 │   ├── hld.mermaid                  ← High-level design source
 │   ├── hld.png / hld.pdf            ← Exported HLD diagram
 │   ├── hld.md                       ← Diagram walkthrough
-│   ├── reservation-flow.mermaid     ← Reservation state machine
+│   ├── reservation-sequence.mermaid ← One purchase, end to end
+│   ├── reservation-sequence.png / .pdf
+│   ├── reservation-flow.mermaid     ← Every state a reserved unit can be in
 │   └── reservation-flow.png / .pdf  ← Exported state machine
 ├── pdf/                             ← PDF copies of the README, proposal, runbook, walkthrough and ADRs
 ├── verification/
@@ -137,12 +156,12 @@ Full diagram: source [diagrams/hld.mermaid](diagrams/hld.mermaid), exports [PNG]
 
 ## How to Read This Proposal
 
-1. **Start with [docs/PROPOSAL.md](docs/PROPOSAL.md)** for the complete technical strategy: problem and goals, architecture, scalability and fault tolerance, load testing and observability, trade-offs, and the execution plan.
-2. **Read [diagrams/hld.md](diagrams/hld.md)** for a walkthrough of the architecture diagram (exported as `hld.png` / `hld.pdf`).
+1. **Start with the one-page summary at the top of [docs/PROPOSAL.md](docs/PROPOSAL.md)**, then read it for the complete technical strategy: problem and goals, architecture, scalability and fault tolerance, load testing and observability, trade-offs, and the execution plan.
+2. **Read [diagrams/hld.md](diagrams/hld.md)** for a walkthrough of the architecture diagram (exported as `hld.png` / `hld.pdf`), plus the reservation sequence and state machine.
 3. **Browse [docs/adr/](docs/adr/)** for the trade-off reasoning behind each major decision.
 4. **Check [docs/RUNBOOK.md](docs/RUNBOOK.md)** for the live-incident procedure.
 5. **See [scripts/load_test.js](scripts/load_test.js)** for the k6 spike test profile.
-6. **See [verification/](verification/)** for the exhaustive model check of the reservation protocol and what it found.
+6. **Optional depth:** the [appendix](docs/APPENDIX-protocol-details.md) holds the protocol-level detail, and [verification/](verification/) holds the Lua scripts' tests and the exhaustive model checks of the reservation, order and waiting-room protocols, with what they found.
 7. **PDF copies** of every document are in [pdf/](pdf/).
 
 ---

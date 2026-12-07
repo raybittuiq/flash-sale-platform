@@ -1,5 +1,5 @@
 """
-Exhaustive model of the waiting-room admission protocol (PROPOSAL 2.2, ADR 003).
+Exhaustive model of the waiting-room admission protocol (PROPOSAL 2.2, appendix A.1, ADR 003).
 
 Join: ZADD NX into a shard with a score taken from Redis TIME, clamped above the shard's copy of the
 watermark; a signed ticket carrying the stored score is returned. A dispatcher advances the watermark W

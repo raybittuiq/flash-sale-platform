@@ -1,5 +1,5 @@
 """
-Exhaustive model of the documented reservation protocol (PROPOSAL 2.3 / 3.6 / 3.7).
+Exhaustive model of the documented reservation protocol (PROPOSAL 2.3 / 3.6 / 3.7 and appendix A.2 to A.4).
 
 Explores EVERY interleaving of: attempts (with retries and crashes), PSP outcomes (including timeouts
 and late charges), the reaper, claim expiry, reconciliation, and one Redis failover, and checks

@@ -1,98 +1,67 @@
 flowchart TB
-    %% ─── External Users ───
-    subgraph USERS["👥 Users (up to 10M)"]
-        U1[Browser / Mobile]
+    U(["Users: browsers and mobile, up to 10M"])
+
+    subgraph EDGE["1 · Edge: absorb and shape traffic"]
+        CDN["CDN + WAF<br/>cached catalog, counts, queue status<br/>bot challenge and rate limits"]
+        WR["Virtual waiting room<br/>queue users, admit them at a rate<br/>the backend and the PSP can sustain"]
+        WRR[("Waiting-room Redis<br/>sharded queue")]
     end
 
-    %% ─── Edge Layer ───
-    subgraph EDGE["Edge Layer"]
-        CDN["CDN / Edge Cache\n(CloudFront / Fastly)\n• Catalog & event pages (60s TTL)\n• Inventory count (10s TTL)\n• Bot protection (Turnstile)"]
-        WR["Virtual Waiting Room\n• Join: ZADD NX, signed ticket\n• Status polls served from CDN\n• Enter: mints entry token (JWT)\n• Admission = min(capacity, PSP cap),\n  bounded by inventory and Kafka lag"]
+    GW["2 · API gateway<br/>entry-token check, rate limit, TLS"]
+
+    subgraph CORE["3 · Reservation path: stateless, autoscaled"]
+        RS["Reservation service<br/>hold, then pay, then confirm"]
+        REAP["Hold reaper<br/>returns expired holds"]
     end
 
-    %% ─── API Gateway ───
-    GW["API Gateway\n(Kong)\n• Rate limiting per-IP / per-user\n• Entry token validation\n• TLS termination"]
+    INV[("Inventory Redis<br/>atomic counter and TTL holds")]
+    PSP{{"Payment provider<br/>rate-limited, can time out"}}
 
-    %% ─── Core Services ───
-    subgraph SERVICES["Application Services (Stateless, Kubernetes)"]
-        RS["Reservation Service\n• Idempotency claim (SET NX)\n• Atomic hold (Lua)\n• Pin, then PSP, then Confirm\n• Publishes to Kafka"]
-        OW["Order Worker\n(Kafka Consumer)\n• Idempotent insert to Postgres\n• Sends confirmation event"]
-        NS["Notification Service\n• Email / SMS via SendGrid"]
-        REAPER["Hold Reaper\n(every 500 ms)\n• Returns expired, unsettled holds"]
-        RECON["Reconciliation Job\n(Cron, every 5 min)\n• Redis ↔ Postgres ↔ PSP cross-check\n• Auto-heal & alert on drift"]
+    subgraph ASYNC["4 · Async order pipeline"]
+        K[["Kafka: order.created"]]
+        OW["Order workers<br/>idempotent writes"]
+        NS["Notifications<br/>email and SMS"]
     end
 
-    %% ─── Data Stores ───
-    subgraph STORES["Data Stores"]
-        REDIS["Inventory Redis Cluster\n• Counters + holds (atomic Lua)\n• Hold expiry index\n• Idempotency keys\n• Pinned-hold index"]
-        WRREDIS["Waiting-Room Redis Cluster\n• 128 sorted sets, 24 primaries\n• ~1.5 GB for 10M users\n• Separate from inventory"]
-        PG["PostgreSQL\n(RDS Multi-AZ)\n• Orders (source of truth)\n• Payment records\n• Partitioned by drop_id"]
-        KAFKA["Kafka\n• order.created\n• order.confirmed\n64 partitions, keyed by user_id"]
-        CH["ClickHouse\n• Analytics\n• Funnel metrics\n• Error logs"]
+    PG[("PostgreSQL<br/>orders: source of truth")]
+    CH[("ClickHouse<br/>analytics")]
+    RECON["Reconciliation, every 5 min<br/>Redis vs PSP vs Postgres<br/>repairs drift, raises alerts"]
+
+    U ==> CDN
+    CDN ==> WR
+    WR <--> WRR
+    WR ==>|"admitted users<br/>get an entry token"| GW
+    GW ==> RS
+    RS <==>|"atomic hold"| INV
+    REAP --> INV
+    RS <==>|"idempotent payment"| PSP
+    RS ==>|"order.created"| K
+    K ==> OW
+    OW ==> PG
+    K --> NS
+    K --> CH
+    RECON -.-> INV
+    RECON -.-> PSP
+    RECON -.-> PG
+    PG ~~~ GUARD
+    PG ~~~ DR
+    CH ~~~ OBS
+
+    subgraph CROSS["Cross-cutting"]
+        GUARD["Protection on every hop<br/>timeouts, circuit breakers, bulkheads,<br/>retries with jitter, load shedding"]
+        DR["Resilience<br/>Multi-AZ, one write region per drop,<br/>dead-letter topic, failover: pause, reconcile, re-seed"]
+        OBS["Observability<br/>metrics, traces, SLO burn alerts, runbook"]
     end
 
-    %% ─── External ───
-    PSP["PSP\n(Stripe / Braintree)\n• Rate-limited\n• Idempotency key\n• Async status check"]
-
-    %% ─── Observability ───
-    subgraph OBS["Observability"]
-        PROM["Prometheus + Grafana\n• Reservation success rate\n• Kafka consumer lag\n• Queue depth & age\n• Error budget burn"]
-        OTEL["OpenTelemetry → Jaeger\n• Distributed traces\n• Tail-based sampling"]
-    end
-
-    %% ─── Failure Boundaries ───
-    subgraph FAILBOUND["Failure Boundaries"]
-        CB1["Circuit Breaker\nRS → Redis"]
-        CB2["Circuit Breaker\nRS → PSP"]
-        CB3["Circuit Breaker\nOW → Postgres"]
-        REGION["Region / AZ boundary\n• One write region per drop\n• Multi-AZ Redis, RDS, MSK\n• Other regions forward writes\n• Failover: pause drop → reconcile → re-seed"]
-        DLQ["Dead Letter Topic\n• Failed order events\n• Manual review / replay"]
-    end
-
-    %% ─── Flow ───
-    U1 -->|"All traffic"| CDN
-    CDN -->|"Static / cached"| U1
-    CDN -->|"Dynamic requests"| WR
-    WR <-->|"ZADD NX / ZCOUNT"| WRREDIS
-    WR -->|"Entry token (JWT)"| GW
-    GW -->|"Validated token\n+ rate check"| RS
-    RS <-->|"idempotency + hold"| CB1
-    CB1 <--> REDIS
-    REAPER <-->|"sweep expiry index"| REDIS
-    RS -->|"PSP charge call\n+ idempotency key"| CB2
-    CB2 --> PSP
-    PSP -->|"charge_id"| RS
-    RS -->|"order.created event"| KAFKA
-    KAFKA -->|"consume"| OW
-    OW <-->|"batched insert via PgBouncer"| CB3
-    CB3 <--> PG
-    OW -->|"order.confirmed event"| KAFKA
-    KAFKA --> NS
-    NS -->|"Email / SMS"| U1
-    RECON <--> REDIS
-    RECON <--> PG
-    RECON <--> PSP
-    OW -->|"on max retries"| DLQ
-    RS -.->|"metrics / traces"| PROM
-    RS -.->|"metrics / traces"| OTEL
-    OW -.->|"metrics / traces"| PROM
-    WR -.->|"metrics / traces"| PROM
-    PG -->|"replication"| CH
-    KAFKA -->|"stream"| CH
-
-    %% ─── Styling ───
-    classDef edge fill:#1a365d,color:#e2e8f0,stroke:#2b6cb0
-    classDef service fill:#1a4731,color:#c6f6d5,stroke:#276749
-    classDef store fill:#3c1a1a,color:#fed7d7,stroke:#9b2c2c
-    classDef ext fill:#3c2a1a,color:#fbd38d,stroke:#975a16
-    classDef obs fill:#1a2a3c,color:#bee3f8,stroke:#2c5282
-    classDef fault fill:#2d1a3c,color:#e9d8fd,stroke:#6b46c1
-    classDef users fill:#1a1a2e,color:#e2e8f0,stroke:#4a5568
-
-    class CDN,WR edge
-    class RS,OW,NS,RECON,REAPER service
-    class REDIS,WRREDIS,PG,KAFKA,CH store
+    classDef edge fill:#dbeafe,stroke:#2563eb,color:#0f172a
+    classDef svc fill:#dcfce7,stroke:#16a34a,color:#0f172a
+    classDef store fill:#fee2e2,stroke:#dc2626,color:#0f172a
+    classDef ext fill:#ffedd5,stroke:#ea580c,color:#0f172a
+    classDef note fill:#f1f5f9,stroke:#64748b,color:#0f172a
+    classDef user fill:#e2e8f0,stroke:#475569,color:#0f172a
+    class CDN,WR,GW edge
+    class RS,REAP,OW,NS,RECON svc
+    class INV,WRR,PG,CH,K store
     class PSP ext
-    class PROM,OTEL obs
-    class CB1,CB2,CB3,DLQ,REGION fault
-    class U1 users
+    class GUARD,DR,OBS note
+    class U user

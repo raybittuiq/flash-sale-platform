@@ -1,0 +1,42 @@
+sequenceDiagram
+    autonumber
+    actor U as User
+    participant E as CDN and waiting room
+    participant G as API gateway
+    participant R as Reservation service
+    participant I as Inventory Redis
+    participant P as Payment provider
+    participant K as Kafka
+    participant W as Order worker
+    participant D as PostgreSQL
+
+    U->>E: join the queue
+    E-->>U: ticket (position shown from a cached status object)
+    Note over E: users are admitted at a rate the backend can sustain
+    U->>E: enter with an admitted ticket
+    E-->>U: short-lived entry token
+
+    U->>G: reserve (entry token, idempotency key)
+    G->>R: validated request
+    R->>I: atomic: check counter, decrement, create TTL hold
+    I-->>R: held (or sold out)
+    R-->>U: reserved, 10 minutes to pay
+
+    U->>G: checkout (payment details)
+    G->>R: checkout
+    R->>I: pin the hold (it cannot expire mid-payment)
+    R->>P: create and confirm payment (idempotent)
+    P-->>R: success
+    R->>I: confirm the hold (sale is final)
+    R->>K: order.created
+    R-->>U: confirmed
+
+    K->>W: consume event
+    W->>D: insert order (idempotent)
+    W->>K: order.confirmed (drives the notification)
+
+    alt payment fails
+        R->>I: release the hold (the unit returns to stock)
+    else payment provider times out
+        Note over R,P: the hold stays pinned and reconciliation asks the provider, then confirms or releases
+    end

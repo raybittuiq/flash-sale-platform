@@ -1,5 +1,5 @@
 """
-Exhaustive model of the one-unit-per-user rule (PROPOSAL 2.3: the `active` marker), with each user able to
+Exhaustive model of the one-unit-per-user rule (PROPOSAL 2.3 and appendix A.2: the `active` marker), with each user able to
 reserve under two different idempotency keys (reservation ids A and B), the reaper being down long enough
 for a hold key to expire natively, a user retrying with a new key, and a failover re-seed.
 
