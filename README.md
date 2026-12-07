@@ -74,7 +74,7 @@ Additional assumptions made:
 | Payment idempotency | UUID idempotency key per reservation, stored in Redis + sent to PSP | Prevents double-charge on retry |
 | Consistency model | Strong for inventory decrement; eventual for read counts | Covers the strict guarantees; allows cache reads for browse |
 | Multi-region write strategy | Single write-leader per drop (item-level routing); replicas read-only | Avoids split-brain on inventory; acceptable for 99.95% SLO |
-| Autoscale signal | Queue depth + age (not CPU) | CPU lags by minutes; queue depth reflects backpressure in seconds |
+| Autoscale signal | Request tiers: in-flight requests + p95 latency. Kafka consumers: consumer lag. Not CPU | CPU lags by minutes; these reflect backlog within seconds |
 
 Full rationale for each in [docs/adr/](docs/adr/).
 

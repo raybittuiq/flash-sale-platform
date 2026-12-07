@@ -73,11 +73,11 @@ If the system calls the PSP synchronously and then writes the order record, any 
               ↓
          [Bot protection + Rate limiting]
               ↓
-         [Virtual Waiting Room] ←→ [Redis Sorted Set]
-              ↓ (issued a slot token)
+         [Virtual Waiting Room] ←→ [Waiting-room Redis: sorted sets]
+              ↓ (entry token minted when the user is admitted)
          [API Gateway]
               ↓
-         [Reservation Service]  ←→  [Redis: inventory DECR]
+         [Reservation Service]  ←→  [Inventory Redis: idempotency claim + atomic hold]
               ↓ (reservation created with TTL hold)
          [Payment Service]  ←→  [PSP (external)]
               ↓ (payment confirmed)
@@ -120,7 +120,7 @@ Layered rate limiting:
 
 **Bot Protection**
 
-- Waiting room page includes a proof-of-work challenge (Cloudflare Turnstile or similar) before issuing a position token
+- Waiting room page includes a proof-of-work challenge (Cloudflare Turnstile or similar) before issuing a waiting-room ticket
 - Behavioral analysis at the edge: uniform timing, missing browser headers, known datacenter IP ranges → challenged or rejected
 - Entry tokens are signed (HMAC-SHA256) and bound to user ID + device fingerprint; not reusable
 
@@ -160,10 +160,10 @@ This runs as a single atomic operation in Redis. No race condition is possible �
 - The `inventory:{drop_id}:item_id` counter is pre-seeded before the drop goes live (e.g., `SET inventory:{drop123}:item456 50000`)
 - Each successful decrement creates a **hold record** (`hold:{drop_id}:reservation_id`, 10-minute TTL) and an entry in the per-item **expiry index** (`holds:{drop_id}:item_id`, a sorted set scored by expiry time). The hold key is the lookup/audit record; the index exists because Redis cannot be asked "which keys are about to expire", while a sorted set can be range-queried by time.
 - The `{drop_id}` hash tag puts the counter, hold and index in the same Redis Cluster slot. Multi-key Lua scripts require this; without it Redis rejects the script with `CROSSSLOT`.
-- `reservation_id` is derived deterministically from the idempotency key (e.g., UUIDv5). A retry of the same request therefore hits the `EXISTS` check at the top of the script instead of decrementing a second time — even if the first attempt crashed right after the decrement.
-- **Payment succeeds → `Confirm`**: removes the hold from the expiry index and marks the hold `confirmed` (24 h TTL, same as the idempotency key). It is marked, not deleted, so a late retry still sees the hold and cannot decrement again, and the reaper can never return a paid unit. If `Confirm` finds the hold already gone from the index (it expired and was reaped while the charge was in flight), the service voids/refunds that charge and tells the user.
+- `reservation_id` is derived deterministically from the idempotency key (e.g., UUIDv5). A retry of the same request therefore hits the `EXISTS` check at the top of the script instead of decrementing a second time — even if the first attempt crashed right after the decrement. A retry that sees `ALREADY_HELD` skips the decrement and resumes at the PSP call, which is itself idempotent (same key, same result), so a retry after a crash, a timeout or a `Pin` can never double-sell or double-charge.
+- **Payment succeeds → `Confirm`**: removes the hold from the expiry index and marks the hold `confirmed` (24 h TTL, same as the idempotency key). It is marked, not deleted, so a late retry still sees the hold and cannot decrement again, and the reaper can never return a paid unit. `Confirm` is idempotent and also accepts a pinned (`pending_psp`) hold. It fails only when no hold exists at all — it expired and was reaped while the charge was in flight — and then the service voids/refunds that charge and tells the user.
 - **Payment definitively fails → `Release`**: in one atomic script, removes the hold and index entry and increments the counter. It does nothing if the hold is already settled, so it is safe to call twice and a confirmed hold is never released.
-- **PSP outcome unknown (timeout) → `Pin`**: removes the hold from the expiry index and marks it `pending_psp`, so the reaper cannot return a unit that may have been paid for. Reconciliation then asks the PSP by idempotency key and calls `Confirm` (charge exists) or `Release` (no charge).
+- **PSP outcome unknown (timeout) → `Pin`**: removes the hold from the expiry index, marks it `pending_psp` and extends its life to 24 h, so the reaper cannot return a unit that may have been paid for. Reconciliation then asks the PSP by idempotency key and calls `Confirm` (charge exists) or `Release` (no charge).
 
 **TTL-Based Holds and Release**
 
@@ -216,7 +216,7 @@ Do **not** partition by `item_id` — that would create a hot partition for a po
 
 **Idempotency**
 
-Each reservation attempt carries a client-generated UUID idempotency key (ADR 004), claimed in Redis as `idempotency:{key}` with `SET … NX EX 30` before any inventory is touched; the final result replaces the claim (24 h TTL). The 3-attempts-per-user cap is a separate counter (`attempts:{drop_id}:{user_id}`), so several attempts never collide on one key. The key is:
+Each reservation attempt carries a client-generated UUID idempotency key (ADR 004), claimed in Redis as `idempotency:{key}` with `SET … NX EX 30` before any inventory is touched; the final result replaces the claim (24 h TTL). The 3-attempts-per-user cap is a separate counter (`attempts:{drop_id}:{user_id}`), so several attempts never collide on one key; it is incremented only when a new key is claimed, never by a retry of an existing one. The key is:
 1. Sent to the PSP as the idempotency key on the charge call
 2. Stored in Postgres with the order record
 3. Checked before any retry — if a record exists for this key, return the existing result without re-processing
@@ -485,7 +485,7 @@ Each constraint from the brief, the load it creates, where that load lands and t
 
 | Constraint | Load it creates | Where it lands | Headroom |
 |---|---|---|---|
-| 500K req/sec peak, 50:1 read:write | ≈490K reads, ≈10K writes/sec. About 95% of reads are CDN hits, leaving ≈25K read rps at origin; during the join burst the origin sees up to ~500K rps of joins | CDN; Waiting Room pods (20–300 × ~2K rps = up to 600K rps); API pods (50–500 × ~500 rps = 25K–250K rps) | ≥1.2x on joins, ≥2x on steady traffic |
+| 500K req/sec peak, 50:1 read:write | ≈490K reads, ≈10K writes/sec. About 95% of reads are CDN hits, leaving ≈25K read rps at origin; during the join burst the origin sees up to ~500K rps of joins | CDN; Waiting Room pods (20–300 × ~2K rps = up to 600K rps); API pods (50–500 × ~500 rps = 25K–250K rps) | ≥1.2x on joins at 300 pods; steady ≈35K rps needs ~70 of the 500 API pods (≈7x at the ceiling), so the floor of 50 pods must scale out within the < 3 min target |
 | 10M users in the waiting room | Joins at ≤500K/sec, so the room fills in ≥20 s; ≈1.5 GB RAM | `ZADD NX` on 16 primaries (≈100K/s each = 1.6M/s); 128 logical shards | 3x on write rate, memory is trivial |
 | 10M users polling for position | 10M ÷ 20 s average interval = 500K polls/sec of one shared object | CDN cache (2 s TTL), zero origin load | Bounded by CDN capacity, not by us |
 | Sell-out (≈10M users still waiting) | `state: sold_out` in the cached status object; no per-user work | CDN cache | No origin or Redis cost |
@@ -531,6 +531,8 @@ What would break first as load grows, in order: the PSP rate limit (raise it or 
 | Redis node failure | Kill redis-server pod | Circuit breaker opens; 503 with retry |
 | PSP timeout (5s delay) | Chaos Mesh / Toxiproxy | Bulkhead isolates; orders queued; no timeout cascade |
 | Kafka partition leader reelection | Kafka CLI partition reassign | Consumer lag spike; catches up within 30s |
+| Inventory Redis primary failover mid-sale | Kill the primary under spike load | Counter re-derived before tokens resume; reconciliation proves zero oversell; charges with no hold are voided |
+| Hold reaper stopped | Scale the sweeper to 0 for 5 min | `expired_holds_overdue` alert fires; sweep catches up on restart (~4,000 units/sec); no unit lost or double-released |
 | Postgres failover (Multi-AZ) | RDS failover API | 30–60s downtime; order writes fail; Kafka retains events; replayed on recovery |
 | Network partition between regions | Chaos Mesh | Write region isolated; waiting room holds users; no oversell |
 
@@ -556,6 +558,8 @@ What would break first as load grows, in order: the PSP rate limit (raise it or 
 | `psp_timeout_rate` | PSP health | > 5% for 30s |
 | `waiting_room_queue_depth` | Load ahead of reservation service | > 500K |
 | `waiting_room_slot_rate` | Entry token issuance rate | Drops > 50% from baseline |
+| `expired_holds_overdue` | Index entries past expiry that the reaper has not returned (reaper health) | > 0 for 30s |
+| `pending_psp_holds_age` | Age of the oldest pinned hold (unresolved payment outcome) | > 15 min |
 | `error_budget_burn_rate` | 99.95% SLO consumption | > 14.4x over both 5 min and 1 h windows (fast burn) |
 
 **Logs (structured JSON → ClickHouse or CloudWatch Logs Insights):**
