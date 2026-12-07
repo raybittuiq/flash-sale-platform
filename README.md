@@ -102,6 +102,9 @@ flash-sale-platform/
 │   ├── reservation-flow.mermaid     ← Reservation state machine
 │   └── reservation-flow.png / .pdf  ← Exported state machine
 ├── pdf/                             ← PDF copies of the README, proposal, runbook, walkthrough and ADRs
+├── verification/
+│   ├── reservation_model.py         ← Exhaustive model check of the hold / payment / failover protocol
+│   └── README.md                    ← What it checks and the results
 ├── scripts/
 │   ├── load_test.js                 ← k6 load test script (spike / soak / stress)
 │   └── cache_warmer.sh              ← CDN pre-warm step from the runbook
@@ -134,7 +137,8 @@ Full diagram: source [diagrams/hld.mermaid](diagrams/hld.mermaid), exports [PNG]
 3. **Browse [docs/adr/](docs/adr/)** for the trade-off reasoning behind each major decision.
 4. **Check [docs/RUNBOOK.md](docs/RUNBOOK.md)** for the live-incident procedure.
 5. **See [scripts/load_test.js](scripts/load_test.js)** for the k6 spike test profile.
-6. **PDF copies** of every document are in [pdf/](pdf/).
+6. **See [verification/](verification/)** for the exhaustive model check of the reservation protocol and what it found.
+7. **PDF copies** of every document are in [pdf/](pdf/).
 
 ---
 

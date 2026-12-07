@@ -175,8 +175,8 @@ If found: **P0 escalation** — contact PSP and begin refund process for duplica
 - Inventory counter is lost or suspect (node holding the inventory key was the primary with no replica, or it failed over and may be missing the last second of decrements) → do **not** simply `SET` a number while sales are live:
   1. Pause the drop: `redis-cli SET drop:{drop_id}:status paused`
   2. Wait for in-flight payments to drain (longer than the 5 s PSP timeout)
-  3. Compute `remaining = initial_inventory − confirmed_orders (Postgres) − charges the PSP shows that are not yet orders`
-  4. Reseed: `redis-cli SET "inventory:{drop_id}:{item_id}" {remaining}`
+  3. Run reconciliation to completion (resolve pinned holds, void orphan charges), then compute `remaining = initial_inventory − non-voided PSP charges`
+  4. Reseed: `redis-cli SET "inventory:{drop_id}:{item_id}" {remaining}` and recreate a `confirmed` hold marker (`hold:{drop_id}:{reservation_id}` = `confirmed`, 24 h TTL) for the reservation behind every non-voided charge, otherwise a paid user's retry is told SOLD_OUT
   5. Resume: set the drop status back to `active`
 
 ---

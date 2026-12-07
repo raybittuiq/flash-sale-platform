@@ -140,7 +140,11 @@ For inventory count reads (the "X remaining" display), the API gateway coalesces
 -- KEYS[2] = "hold:{drop_id}:reservation_id"  hold record (TTL)
 -- KEYS[3] = "holds:{drop_id}:item_id"        expiry index (sorted set, score = unix expiry time)
 -- KEYS[4] = "drop:{drop_id}:floor"           optional safety-stock floor (kill switch); absent = 0
+-- KEYS[5] = "void:{drop_id}:reservation_id"  tombstone written when a charge was voided
 -- ARGV    = ttl_seconds (600), user_id, reservation_id, expiry_unix
+if redis.call('EXISTS', KEYS[5]) == 1 then
+    return {0, "VOIDED"}         -- this reservation's charge was voided: caller must use a new idempotency key
+end
 if redis.call('EXISTS', KEYS[2]) == 1 then
     return {1, "ALREADY_HELD"}   -- retry of the same reservation: never decrement twice
 end
@@ -163,8 +167,9 @@ This runs as a single atomic operation in Redis. No race condition is possible �
 - Each successful decrement creates a **hold record** (`hold:{drop_id}:reservation_id`, 10-minute TTL) and an entry in the per-item **expiry index** (`holds:{drop_id}:item_id`, a sorted set scored by expiry time). The hold key is the lookup/audit record; the index exists because Redis cannot be asked "which keys are about to expire", while a sorted set can be range-queried by time.
 - The `{drop_id}` hash tag puts the counter, hold and index in the same Redis Cluster slot. Multi-key Lua scripts require this; without it Redis rejects the script with `CROSSSLOT`.
 - `reservation_id` is derived deterministically from the idempotency key (e.g., UUIDv5). A retry of the same request therefore hits the `EXISTS` check at the top of the script instead of decrementing a second time — even if the first attempt crashed right after the decrement. A retry that sees `ALREADY_HELD` skips the decrement and resumes at the PSP call, which is itself idempotent (same key, same result), so a retry after a crash, a timeout or a `Pin` can never double-sell or double-charge.
-- **Payment succeeds → `Confirm`**: removes the hold from the expiry index and marks the hold `confirmed` (24 h TTL, same as the idempotency key). It is marked, not deleted, so a late retry still sees the hold and cannot decrement again, and the reaper can never return a paid unit. `Confirm` is idempotent and also accepts a pinned (`pending_psp`) hold. It fails only when no hold exists at all — it expired and was reaped while the charge was in flight — and then the service voids/refunds that charge and tells the user.
+- **Payment succeeds → `Confirm`**: removes the hold from the expiry index and marks the hold `confirmed` (24 h TTL, same as the idempotency key). It is marked, not deleted, so a late retry still sees the hold and cannot decrement again, and the reaper can never return a paid unit. `Confirm` is idempotent, also accepts a pinned (`pending_psp`) hold, and refuses a reservation that has a void tombstone. It fails only when no hold exists at all — it expired and was reaped while the charge was in flight — and then the service voids/refunds that charge and tells the user.
 - **Payment definitively fails → `Release`**: in one atomic script, removes the hold and index entry and increments the counter. It does nothing if the hold is already settled, so it is safe to call twice and a confirmed hold is never released.
+- **Void tombstone**: before reconciliation releases a pinned hold that has no charge, or voids/refunds a charge, it writes `void:{drop_id}:reservation_id` (24 h). The reserve script and `Confirm` both refuse a tombstoned reservation, so a stale or retried attempt can never confirm a unit whose charge was voided (a sold unit with a refunded payment). The user retries with a new idempotency key. Reconciliation also acts on a pinned hold only after a grace period longer than the maximum attempt duration (60 s against the 8 s gateway deadline).
 - **PSP outcome unknown (timeout) → `Pin`**: removes the hold from the expiry index, marks it `pending_psp` and extends its life to 24 h, so the reaper cannot return a unit that may have been paid for. Reconciliation then asks the PSP by idempotency key and calls `Confirm` (charge exists) or `Release` (no charge).
 
 **TTL-Based Holds and Release**
@@ -451,7 +456,8 @@ Thresholds are failure rates over a window with a minimum call volume, not fixed
 
 **Counter re-derivation after a Redis failover (the "no oversell" backstop):**
 - Pause the drop: no new entry tokens, and existing tokens are rejected at the gateway so no new `/reserve` can race the re-seed. Then wait for in-flight payments to drain (longer than the 5 s PSP timeout).
-- Re-seed the counter as `initial_inventory − confirmed_orders (Postgres) − charges the PSP shows that are not yet orders`. Unpaid holds are lost on purpose: their owners simply have to re-reserve, and a late successful charge is voided because `Confirm` finds no hold.
+- Run reconciliation to completion first: resolve every pinned hold and void every orphan charge (a charge whose unit was already returned and resold). Otherwise two charges can exist for one unit and the formula below goes negative.
+- Re-seed the counter as `initial_inventory − (non-voided charges at the PSP)` and, in the same step, recreate a `confirmed` hold marker for the reservation behind every non-voided charge. The markers matter: idempotency keys are lost with Redis, so without them a paid user's retry would see SOLD_OUT (and be refunded) or take a second unit. Unpaid holds are lost on purpose: their owners re-reserve, and a late successful charge is voided because `Confirm` finds no hold.
 - Final guard in Postgres: the Order Worker inserts orders in batches and, in the same transaction, runs `UPDATE item_inventory SET sold = sold + n WHERE item_id = ? AND sold + n <= total`. This is one update per batch (not per order), so the hot-row problem does not return. Orders that would exceed the total are dead-lettered and refunded.
 
 ---
