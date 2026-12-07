@@ -8,7 +8,7 @@ This runbook covers the most common failure scenarios during or around a live fl
 
 - [ ] Inventory counter pre-seeded: `redis-cli SET inventory:{drop_id}:{item_id} {count}`
 - [ ] Waiting room service healthy: `kubectl get pods -l app=waiting-room`
-- [ ] Waiting-room Redis cluster at full size (16 primaries) and the `/waiting-room/status` object served from the CDN (cache hit, 2 s TTL)
+- [ ] Waiting-room Redis cluster at full size (24 primaries) and the `/waiting-room/status` object served from the CDN (cache hit, 2 s TTL)
 - [ ] Reservation service scaled: target pod count confirmed in Kubernetes
 - [ ] CDN cache warm: run `scripts/cache_warmer.sh {drop_id}`
 - [ ] Alert silence window open in Grafana (expected high traffic noise)
@@ -29,7 +29,7 @@ This runbook covers the most common failure scenarios during or around a live fl
 | Stop all reservations | `kubectl scale deployment/reservation-service --replicas=0` | All `/reserve` calls return 503; waiting room holds users | Yes: scale back up |
 | Inventory floor | `redis-cli SET drop:{drop_id}:floor 500` | The reserve script stops selling once remaining ≤ 500 (holds back 500 units as safety stock) | Yes: set to 0 |
 | Tighten rate limit | Update Kong rate limit plugin via Admin API (no deploy) | Halve per-user and per-IP limits | Yes: revert config |
-| Enable PSP bypass | Feature flag: `redis-cli SET ff:psp_bypass 1` | Queue payments for async processing; reservation confirmed provisionally, queued payments are pinned so the reaper cannot release them (reversed and released if the async charge fails) | Yes: set to 0; watch for payment failure rate |
+| Enable PSP bypass | Feature flag: `redis-cli SET ff:psp_bypass 1` | Queue payments for async processing; the user sees "payment pending", never "confirmed", and the already-pinned hold is confirmed only when the async charge succeeds (released, and the user told, if it fails) | Yes: set to 0; watch for payment failure rate |
 | Redirect to waiting room | CDN rule: return 302 to `/waiting-room` for all `/reserve` paths | Sends all users to waiting room; buys time | Yes: remove CDN rule |
 | CDN cache purge | Fastly/CloudFront purge for `{drop_id}` prefix | Forces fresh content from origin | N/A |
 
@@ -131,16 +131,16 @@ excess = confirmed_order_count - initial_inventory
 **Step 2: Check for duplicate charges**
 ```sql
 -- Any duplicate psp_charge_id?
-SELECT psp_charge_id, COUNT(*) as cnt
+SELECT drop_id, psp_charge_id, COUNT(*) as cnt
 FROM orders
-GROUP BY psp_charge_id
+GROUP BY drop_id, psp_charge_id
 HAVING COUNT(*) > 1;
 ```
 If found: **P0 escalation** — contact PSP and begin refund process for duplicates.
 
 **Step 3: Check idempotency**
 - If users report being charged twice: check idempotency_key in Redis for their session
-- Cross-check with PSP API: `GET /charges?idempotency_key={key}`
+- Cross-check with the PSP: retrieve the payment by the PSP ID stored in the pinned hold (`hold:{drop_id}:{reservation_id}`) or in Postgres; PSPs have no reliable "look up by idempotency key" call
 - If charge exists in PSP but not in Postgres orders: Order Worker likely failed; check DLQ topic
 
 **Step 4: Clear backlog**
@@ -207,7 +207,7 @@ If found: **P0 escalation** — contact PSP and begin refund process for duplica
 
 ### Scenario 6: Stuck Reservations (Holds Not Released)
 
-**Detection**: Reconciliation job alert: holds older than 12 minutes that haven't converted to orders or released.
+**Detection**: `expired_holds_overdue` (index entries more than 30 s past expiry, so the reaper is behind) or `pending_psp_holds_age` > 5 minutes.
 
 **Symptoms**: Inventory counter shows units held but not being sold; users who paid are not getting orders.
 
@@ -219,7 +219,7 @@ redis-cli ZCOUNT "holds:{drop_id}:{item_id}" -inf "$(date +%s)"
 redis-cli ZRANGEBYSCORE "holds:{drop_id}:{item_id}" -inf "$(date +%s)" LIMIT 0 20
 
 # Holds waiting on an unknown PSP outcome are not in that index: they are hold:{drop_id}:<reservation_id>
-# keys whose value is "pending_psp". Any older than 15 minutes with no order in Postgres are stuck.
+# keys whose value is "pending_psp". Any older than 5 minutes with no order in Postgres are stuck.
 ```
 
 **Step 2: Check Order Worker**

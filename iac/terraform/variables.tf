@@ -23,3 +23,8 @@ variable "vpc_id" {
   description = "ID of the existing VPC to deploy into"
   type        = string
 }
+
+variable "app_security_group_id" {
+  description = "Security group of the application tier (EKS nodes); the only source allowed to reach Redis, Kafka and Postgres"
+  type        = string
+}

@@ -15,7 +15,7 @@ flowchart TB
 
     %% ─── Core Services ───
     subgraph SERVICES["Application Services (Stateless, Kubernetes)"]
-        RS["Reservation Service\n• Idempotency claim (SET NX)\n• Atomic hold (Lua)\n• Calls PSP, then Confirm\n• Publishes to Kafka"]
+        RS["Reservation Service\n• Idempotency claim (SET NX)\n• Atomic hold (Lua)\n• Pin, then PSP, then Confirm\n• Publishes to Kafka"]
         OW["Order Worker\n(Kafka Consumer)\n• Idempotent insert to Postgres\n• Sends confirmation event"]
         NS["Notification Service\n• Email / SMS via SendGrid"]
         REAPER["Hold Reaper\n(every 500 ms)\n• Returns expired, unsettled holds"]
@@ -25,9 +25,9 @@ flowchart TB
     %% ─── Data Stores ───
     subgraph STORES["Data Stores"]
         REDIS["Inventory Redis Cluster\n• Counters + holds (atomic Lua)\n• Hold expiry index\n• Idempotency keys\n• Rate limit counters\n• Session tokens"]
-        WRREDIS["Waiting-Room Redis Cluster\n• 128 sorted sets, 16 primaries\n• ~1.5 GB for 10M users\n• Separate from inventory"]
+        WRREDIS["Waiting-Room Redis Cluster\n• 128 sorted sets, 24 primaries\n• ~1.5 GB for 10M users\n• Separate from inventory"]
         PG["PostgreSQL\n(RDS Multi-AZ)\n• Orders (source of truth)\n• Payment records\n• Partitioned by drop_id"]
-        KAFKA["Kafka\n• order.created\n• order.confirmed\n• hold.released (audit)\n64 partitions, keyed by user_id"]
+        KAFKA["Kafka\n• order.created\n• order.confirmed\n64 partitions, keyed by user_id"]
         CH["ClickHouse\n• Analytics\n• Funnel metrics\n• Error logs"]
     end
 
@@ -45,6 +45,7 @@ flowchart TB
         CB1["Circuit Breaker\nRS → Redis"]
         CB2["Circuit Breaker\nRS → PSP"]
         CB3["Circuit Breaker\nOW → Postgres"]
+        REGION["Region / AZ boundary\n• One write region per drop\n• Multi-AZ Redis, RDS, MSK\n• Other regions forward writes\n• Failover: pause drop → reconcile → re-seed"]
         DLQ["Dead Letter Topic\n• Failed order events\n• Manual review / replay"]
     end
 
@@ -93,5 +94,5 @@ flowchart TB
     class REDIS,WRREDIS,PG,KAFKA,CH store
     class PSP ext
     class PROM,OTEL obs
-    class CB1,CB2,CB3,DLQ fault
+    class CB1,CB2,CB3,DLQ,REGION fault
     class U1 users

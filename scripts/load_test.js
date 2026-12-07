@@ -1,35 +1,34 @@
 /**
- * k6 Load Test Script — Flash Sale Spike Profile
+ * k6 load test: flash-sale spike, soak and stress profiles.
  *
- * Each virtual user does the two steps of a purchase, measured against separate targets:
- *   POST /reserve   inventory hold          p99 < 500 ms
- *   POST /checkout  payment confirmation    p99 < 3 s (dominated by the PSP)
+ * LOAD IS A REQUEST RATE, NOT A VU COUNT. TARGET_RPS is the total HTTP request rate for THIS k6
+ * instance, split between two scenarios in the brief's 50:1 read:write proportion:
  *
- * Load is an ARRIVAL RATE (iterations per second), not a VU count: a VU is not a request
- * rate, so VUs cannot represent a 500K req/sec peak. TARGET_RPS is per k6 instance; one
- * instance sustains roughly 5-10K/sec, so the full 500K/sec peak runs distributed
+ *   browse    GET /items/{id}/count            ~96% of requests  (reads, CDN-cacheable)
+ *   purchase  POST /reserve then POST /checkout  ~4% of requests (two writes per purchase)
+ *
+ * One k6 instance sustains roughly 5-10K req/sec, so the 500K req/sec peak runs distributed
  * (about 100 instances, e.g. the k6 operator), each started with the same settings.
  *
- * Tests three scenarios:
- *   1. Spike:  30-second ramp to TARGET_RPS, hold 5 min (mimics a drop opening)
- *   2. Soak:   constant 2,000/sec for 4 hours (steady state; catches leaks)
- *   3. Stress: ramp to 2x TARGET_RPS (find the breaking point)
+ * Latency targets are separate: the hold step (/reserve) p99 < 500 ms, payment confirmation
+ * (/checkout) p99 < 3 s (dominated by the PSP).
+ *
+ * Outcomes:
+ *   - 201 / 202 / 410 (sold out) / 429 (rate limited) are correct outcomes.
+ *   - 503 with Retry-After is deliberate load shedding, tracked separately, not an error.
+ *   - 500 / 502 / 504 are errors.
  *
  * Usage:
- *   k6 run scripts/load_test.js                    # spike (default)
- *   k6 run -e PROFILE=soak scripts/load_test.js    # soak
- *   k6 run -e PROFILE=stress scripts/load_test.js  # stress
- *   k6 run -e TARGET_RPS=8000 scripts/load_test.js # per-instance rate (default 5000)
+ *   k6 run scripts/load_test.js                      # spike (default)
+ *   k6 run -e PROFILE=soak INSTANCES=1 scripts/load_test.js
+ *   k6 run -e PROFILE=stress scripts/load_test.js
+ *   k6 run -e TARGET_RPS=8000 -e BASE_URL=https://staging.example.com scripts/load_test.js
  *
- * Prerequisites:
- *   - k6 installed: https://k6.io/docs/get-started/installation/
- *   - Target service running and reachable at BASE_URL
- *   - Set BASE_URL env var (defaults to http://localhost:8080)
- *
- * Key assertions:
- *   - p99 latency < 500ms on /reserve (hold step) and < 3s on /checkout (payment confirmation)
- *   - Reservation success rate >= 99% (excluding expected 410 Sold Out responses)
- *   - Error rate (5xx) < 0.1%
+ * Notes:
+ *   - Run against staging with PSP test-mode tokens only.
+ *   - At the design rate (~10K purchases/sec) the 50K units sell out in seconds and nearly all
+ *     purchases then get 410; that is the expected shape of a drop. For the waiting-room flow,
+ *     point BASE_URL at an environment where the waiting room is enabled and supply ENTRY_TOKEN.
  */
 
 import http from "k6/http";
@@ -38,164 +37,157 @@ import { Counter, Rate, Trend } from "k6/metrics";
 import { uuidv4 } from "https://jslib.k6.io/k6-utils/1.4.0/index.js";
 
 // ─── Custom metrics ───
-const reservationSuccessRate = new Rate("reservation_success_rate");
+const reservationSuccessRate = new Rate("reservation_success_rate"); // the SLI: excludes sold-out / rate-limited
 const soldOutRate = new Rate("sold_out_rate");
-const serverErrorRate = new Rate("server_error_rate");
+const serverErrorRate = new Rate("server_error_rate"); // 500 / 502 / 504 only
+const shedRate = new Rate("load_shed_rate"); // 503 with Retry-After
 const reservationLatency = new Trend("reservation_latency_ms", true);
 const checkoutLatency = new Trend("checkout_latency_ms", true);
-const totalReservations = new Counter("total_reservation_attempts");
+const totalPurchases = new Counter("total_purchase_attempts");
 
 // ─── Configuration ───
 const BASE_URL = __ENV.BASE_URL || "http://localhost:8080";
 const PROFILE = __ENV.PROFILE || "spike";
-const TARGET_RPS = Number(__ENV.TARGET_RPS || 5000); // iterations/sec for THIS k6 instance
+const TARGET_RPS = Number(__ENV.TARGET_RPS || 5000); // total requests/sec for THIS instance
+const INSTANCES = Number(__ENV.INSTANCES || 1); // used by the soak profile to split a fixed total
+const DROP_ID = __ENV.DROP_ID || "drop_loadtest_001";
+const ITEM_ID = __ENV.ITEM_ID || "item_001";
+const ENTRY_TOKEN = __ENV.ENTRY_TOKEN || "";
 
-// ─── Load profiles ───
+// 50:1 read:write by request count. A purchase is two write requests (reserve, checkout), so
+// writes are total/51 of all requests and purchases start at half that rate.
+const READ_WRITE_RATIO = 50;
+const WRITES_PER_PURCHASE = 2;
+
+function rates(totalRps) {
+  const writesPerSec = totalRps / (READ_WRITE_RATIO + 1);
+  return {
+    purchase: Math.max(1, Math.round(writesPerSec / WRITES_PER_PURCHASE)),
+    browse: Math.max(1, Math.round(totalRps - writesPerSec)),
+  };
+}
+
+function ramping(exec, rate, stages, vusPerRate) {
+  return {
+    executor: "ramping-arrival-rate",
+    exec,
+    startRate: Math.max(1, Math.round(rate / 50)),
+    timeUnit: "1s",
+    preAllocatedVUs: Math.max(10, Math.round(rate * vusPerRate * 0.3)),
+    maxVUs: Math.max(50, Math.round(rate * vusPerRate)),
+    stages: stages.map((s) => ({ duration: s.duration, target: Math.round(rate * s.factor) })),
+  };
+}
+
+function constant(exec, rate, duration, vusPerRate) {
+  return {
+    executor: "constant-arrival-rate",
+    exec,
+    rate: Math.max(1, Math.round(rate)),
+    timeUnit: "1s",
+    duration,
+    preAllocatedVUs: Math.max(10, Math.round(rate * vusPerRate * 0.3)),
+    maxVUs: Math.max(50, Math.round(rate * vusPerRate)),
+  };
+}
+
+function profile(totalRps, mk, thresholds) {
+  const r = rates(totalRps);
+  return {
+    scenarios: {
+      browse: mk("browse", r.browse, 2),
+      purchase: mk("purchase", r.purchase, 8),
+    },
+    thresholds,
+  };
+}
+
+const SPIKE_STAGES = [
+  { duration: "30s", factor: 1 }, // the thundering-herd ramp
+  { duration: "5m", factor: 1 }, // the drop window
+  { duration: "2m", factor: 0 },
+];
+const STRESS_STAGES = [
+  { duration: "2m", factor: 0.5 },
+  { duration: "2m", factor: 1 },
+  { duration: "2m", factor: 1.5 },
+  { duration: "2m", factor: 2 },
+  { duration: "5m", factor: 2 },
+  { duration: "2m", factor: 0 },
+];
+
 const PROFILES = {
-  spike: {
-    // Ramp from ~2% to TARGET_RPS in 30 seconds (the thundering herd moment)
-    // Hold for 5 minutes (the drop window), then ramp down over 2 minutes
-    scenarios: {
-      spike: {
-        executor: "ramping-arrival-rate",
-        startRate: Math.max(1, Math.round(TARGET_RPS / 50)),
-        timeUnit: "1s",
-        preAllocatedVUs: Math.round(TARGET_RPS / 2),
-        maxVUs: TARGET_RPS * 3,
-        stages: [
-          { duration: "30s", target: TARGET_RPS },
-          { duration: "5m", target: TARGET_RPS },
-          { duration: "2m", target: 0 },
-        ],
-      },
-    },
-    thresholds: {
-      "reservation_latency_ms{type:reservation}": ["p(99)<500"],
-      "checkout_latency_ms{type:checkout}": ["p(99)<3000"],
-      reservation_success_rate: ["rate>0.99"],
-      server_error_rate: ["rate<0.001"],
-      http_req_duration: ["p(95)<1000"],
-    },
-  },
-
-  soak: {
-    // Sustained normal load for 4 hours — catches memory leaks, goroutine leaks,
-    // Redis key expiry issues, Kafka consumer lag drift.
-    scenarios: {
-      soak: {
-        executor: "constant-arrival-rate",
-        rate: 2000,
-        timeUnit: "1s",
-        duration: "4h",
-        preAllocatedVUs: 1000,
-        maxVUs: 6000,
-      },
-    },
-    thresholds: {
-      "reservation_latency_ms{type:reservation}": ["p(99)<300"],
-      reservation_success_rate: ["rate>0.995"],
-      server_error_rate: ["rate<0.0001"],
-    },
-  },
-
-  stress: {
-    // Find the breaking point. Expected: graceful degradation (503/429) not crashes (5xx).
-    // Waiting room should activate and hold users, not return uncontrolled errors.
-    scenarios: {
-      stress: {
-        executor: "ramping-arrival-rate",
-        startRate: Math.max(1, Math.round(TARGET_RPS / 10)),
-        timeUnit: "1s",
-        preAllocatedVUs: TARGET_RPS,
-        maxVUs: TARGET_RPS * 6,
-        stages: [
-          { duration: "2m", target: Math.round(TARGET_RPS * 0.5) },
-          { duration: "2m", target: TARGET_RPS },
-          { duration: "2m", target: Math.round(TARGET_RPS * 1.5) },
-          { duration: "2m", target: TARGET_RPS * 2 },
-          { duration: "5m", target: TARGET_RPS * 2 },
-          { duration: "2m", target: 0 },
-        ],
-      },
-    },
-    thresholds: {
-      // At stress levels we don't assert p99 — we're looking for failure modes.
-      server_error_rate: ["rate<0.05"], // Up to 5% 5xx acceptable at breaking point
-    },
-  },
+  spike: profile(TARGET_RPS, (e, r, v) => ramping(e, r, SPIKE_STAGES, v), {
+    "reservation_latency_ms{type:reservation}": ["p(99)<500"],
+    "checkout_latency_ms{type:checkout}": ["p(99)<3000"],
+    reservation_success_rate: ["rate>0.99"],
+    server_error_rate: ["rate<0.001"],
+  }),
+  soak: profile(2000 / INSTANCES, (e, r, v) => constant(e, r, "4h", v), {
+    "reservation_latency_ms{type:reservation}": ["p(99)<300"],
+    reservation_success_rate: ["rate>0.995"],
+    server_error_rate: ["rate<0.0001"],
+  }),
+  stress: profile(TARGET_RPS, (e, r, v) => ramping(e, r, STRESS_STAGES, v), {
+    // At stress levels we look for failure modes, not p99. Shedding (503 + Retry-After) and 429 are
+    // graceful; only hard errors count against the budget.
+    server_error_rate: ["rate<0.05"],
+  }),
 };
 
 export const options = PROFILES[PROFILE];
 
-// ─── Shared drop context (set before the test run) ───
-// In a real test: set these to values matching the test environment's seeded data.
-const DROP_ID = __ENV.DROP_ID || "drop_loadtest_001";
-const ITEM_ID = __ENV.ITEM_ID || "item_001";
+function authHeaders(idempotencyKey) {
+  const h = { "Content-Type": "application/json", "X-Idempotency-Key": idempotencyKey };
+  if (ENTRY_TOKEN) h["Authorization"] = `Bearer ${ENTRY_TOKEN}`;
+  return h;
+}
 
-// ─── Main scenario: virtual user flow ───
-export default function () {
+function classify(res) {
+  const isShed = res.status === 503 && res.headers["Retry-After"] !== undefined;
+  const isError = res.status >= 500 && !isShed;
+  serverErrorRate.add(isError);
+  shedRate.add(isShed);
+  return { isShed, isError };
+}
+
+// ─── Read traffic: the 50 in 50:1 ───
+export function browse() {
+  const res = http.get(`${BASE_URL}/items/${ITEM_ID}/count`, { tags: { type: "browse" } });
+  classify(res);
+  check(res, { "browse not a hard error": (r) => r.status < 500 || r.status === 503 });
+}
+
+// ─── Write traffic: hold, then pay ───
+export function purchase() {
   const userId = `loadtest_user_${__VU}_${__ITER}`;
   const idempotencyKey = uuidv4();
-  const paymentToken = `tok_loadtest_${__VU}`; // Use a PSP test-mode token, never a real card
+  const paymentToken = `tok_loadtest_${__VU}`; // use a PSP test-mode token, never a real card
 
-  // ── Step 1: Check the waiting room ──
-  // In a real test, this would join the waiting room queue and poll for a slot token.
-  // For simplicity, we simulate already having a slot token.
-  // A more complete test would implement the full waiting room flow.
-  const waitingRoomRes = http.get(`${BASE_URL}/healthz`, {
-    tags: { type: "healthcheck" },
-  });
-  check(waitingRoomRes, {
-    "healthcheck 200": (r) => r.status === 200,
-  });
-
-  // ── Step 2: Attempt a reservation ──
-  const reservePayload = JSON.stringify({
-    user_id: userId,
-    drop_id: DROP_ID,
-    item_id: ITEM_ID,
-    idempotency_key: idempotencyKey,
-  });
-
-  const reserveRes = http.post(`${BASE_URL}/reserve`, reservePayload, {
-    headers: {
-      "Content-Type": "application/json",
-      "X-Idempotency-Key": idempotencyKey,
-      // In production: "Authorization": "Bearer <entry_token>"
-    },
-    timeout: "5s",
-    tags: { type: "reservation" },
-  });
-
-  totalReservations.add(1);
+  const reserveRes = http.post(
+    `${BASE_URL}/reserve`,
+    JSON.stringify({ user_id: userId, drop_id: DROP_ID, item_id: ITEM_ID, idempotency_key: idempotencyKey }),
+    { headers: authHeaders(idempotencyKey), timeout: "5s", tags: { type: "reservation" } }
+  );
+  totalPurchases.add(1);
   reservationLatency.add(reserveRes.timings.duration, { type: "reservation" });
 
-  const isSuccess = reserveRes.status === 201;
-  const isSoldOut = reserveRes.status === 410;
-  const isAccepted = reserveRes.status === 202; // payment pending
-  const isRateLimited = reserveRes.status === 429;
-  const isServerError = reserveRes.status >= 500;
+  const held = reserveRes.status === 201;
+  const soldOut = reserveRes.status === 410;
+  const expected = held || soldOut || reserveRes.status === 202 || reserveRes.status === 429;
+  const { isShed, isError } = classify(reserveRes);
+  // The SLI excludes correct rejections (sold out, rate limited) and deliberate shedding.
+  if (!(soldOut || reserveRes.status === 429 || isShed)) {
+    reservationSuccessRate.add(held || reserveRes.status === 202);
+  }
+  soldOutRate.add(soldOut);
+  check(reserveRes, { "hold step not a hard error": () => !isError, "expected outcome": () => expected || isShed });
 
-  // Success = confirmed reservation OR sold out (both are correct outcomes).
-  // Rate-limited and pending are also acceptable (not counted as errors).
-  reservationSuccessRate.add(isSuccess || isSoldOut || isRateLimited || isAccepted);
-  soldOutRate.add(isSoldOut);
-  serverErrorRate.add(isServerError);
-
-  check(reserveRes, {
-    "not a server error": (r) => r.status < 500,
-    "response time < 500ms": (r) => r.timings.duration < 500,
-  });
-
-  // Log unexpected responses for debugging.
-  if (isServerError) {
-    console.error(
-      `VU ${__VU} iter ${__ITER}: unexpected ${reserveRes.status}: ${reserveRes.body?.slice(0, 200)}`
-    );
+  if (isError) {
+    console.error(`VU ${__VU} iter ${__ITER}: unexpected ${reserveRes.status}: ${reserveRes.body ? reserveRes.body.slice(0, 200) : ""}`);
   }
 
-  // ── Step 3: Confirm payment for the held reservation (separate p99 < 3s target) ──
-  if (isSuccess) {
+  if (held) {
     let reservationId = null;
     try {
       reservationId = reserveRes.json("reservation_id");
@@ -211,38 +203,28 @@ export default function () {
         amount_cents: 7500,
         currency: "USD",
       }),
-      {
-        headers: { "Content-Type": "application/json", "X-Idempotency-Key": idempotencyKey },
-        timeout: "10s",
-        tags: { type: "checkout" },
-      }
+      { headers: authHeaders(idempotencyKey), timeout: "10s", tags: { type: "checkout" } }
     );
     checkoutLatency.add(checkoutRes.timings.duration, { type: "checkout" });
-    serverErrorRate.add(checkoutRes.status >= 500);
+    const c = classify(checkoutRes);
     check(checkoutRes, {
-      "checkout not a server error": (r) => r.status < 500,
+      "checkout not a hard error": () => !c.isError,
       "reservation_id present": () => reservationId !== null,
     });
   }
 }
 
-// ─── Setup: seed inventory before the test ───
+// ─── Setup ───
 export function setup() {
-  console.log(`Starting ${PROFILE} load test against ${BASE_URL}`);
+  console.log(`Starting ${PROFILE} at ${TARGET_RPS} req/s (this instance) against ${BASE_URL}`);
   console.log(`Drop: ${DROP_ID}, Item: ${ITEM_ID}`);
   console.log(`
-NOTE: Before running this test, ensure:
-  1. Redis inventory counter is seeded:
-     redis-cli SET "inventory:{${DROP_ID}}:${ITEM_ID}" 50000
-  2. The reservation service is running and healthy
-  3. Kafka is accessible from the service
-  4. For spike/stress tests: the waiting room is bypassed
-     (or the test is extended to include the waiting room flow)
+Before running: seed inventory (redis-cli SET "inventory:{${DROP_ID}}:${ITEM_ID}" 50000), confirm the
+reservation service and Kafka are healthy, and use PSP test-mode credentials. If the waiting room is
+enabled, pass ENTRY_TOKEN; otherwise run against an environment where it is bypassed.
 `);
 }
 
-// ─── Teardown: print summary ───
-export function teardown(data) {
+export function teardown() {
   console.log("Load test completed.");
 }
-

@@ -19,7 +19,7 @@ Apply **different consistency models to different data types**:
 
 | Data | Consistency | Model | Rationale |
 |---|---|---|---|
-| Inventory decrement | Strong (linearizable) | Redis DECR via Lua (single Redis leader) | No oversell possible |
+| Inventory decrement | Strong (linearizable on the single primary) | Redis DECR via Lua (single Redis leader) | No oversell while one primary is authoritative; replication is asynchronous, so after a failover the counter is re-derived from PSP charges before the drop reopens (ADR 006) |
 | Order record write | Strong | PostgreSQL ACID | Financial record; must be durable |
 | Inventory count display | Eventual (10–30s stale) | CDN/Redis cache | Cosmetic; doesn't affect correctness |
 | Product catalog | Eventual (60s stale) | CDN cache | Low write rate; staleness harmless |

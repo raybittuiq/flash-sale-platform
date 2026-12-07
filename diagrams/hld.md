@@ -23,7 +23,7 @@ All 10M users hit the same entry point: the CDN. No request goes directly to any
 
 **Virtual Waiting Room**
 
-- When a drop opens, users join a Redis Sorted Set (member = user or device ID, score = arrival_timestamp_ms + jitter) with `ZADD NX`, sharded across 128 sorted sets on a dedicated 16-primary waiting-room Redis cluster, and receive a signed ticket carrying their score
+- When a drop opens, users join a Redis Sorted Set (member = user or device ID, score = arrival_timestamp_ms + jitter) with `ZADD NX`, sharded across 128 sorted sets on a dedicated 24-primary waiting-room Redis cluster, and receive a signed ticket carrying their score
 - Position is computed by the client from a public status object (`admitted_up_to_score`, `admit_rate`) cached at the CDN for 2 seconds, so 10M waiting users generate no origin load
 - A dispatcher advances the admitted-score watermark about 10 times per second. A client whose score is under the watermark calls `enter` and gets a **signed entry token** (JWT, 5-minute TTL, bound to user_id + device fingerprint)
 - The admission rate N is the lower of the reservation capacity and the PSP rate cap, is reduced while Kafka consumer lag or errors are rising, and stops once outstanding tokens exceed remaining inventory; at sell-out the cached status flips to `sold_out` for every waiting user
@@ -44,9 +44,9 @@ All 10M users hit the same entry point: the CDN. No request goes directly to any
 
 This is the hot path. Its design is optimized for sub-100ms latency per operation:
 
-1. **Idempotency claim**: `SET idempotency:{user_id}:{key} processing NX EX 30`. If the key already holds a result, return it (no processing, no charge); if another request holds the claim, return "pending". The claim happens before any inventory is touched, so a retry can never decrement twice.
+1. **Idempotency claim**: `SET idempotency:{drop_id}:{user_id}:{key} processing NX EX 30`. If the key already holds a result, return it (no processing, no charge); if another request holds the claim, return "pending". The claim happens before any inventory is touched, so a retry can never decrement twice.
 2. **Inventory hold**: Execute the Redis Lua script — atomically checks counter > 0, decrements it, creates a TTL-based hold record and adds the hold to the expiry index. This is the single atomic operation that prevents overselling. The response to the user at this point is the reservation-path SLO (p99 < 500 ms).
-3. **PSP call** (payment confirmation, tracked separately: p99 < 3 s): Charge the user via the external payment provider. The idempotency key is passed to the PSP, which returns the original charge result for a repeated key (no double-charge). A timeout is not retried inline: the hold is pinned (it cannot be reaped) and reconciliation checks the PSP by the same key to learn the outcome.
+3. **Checkout: pin, then PSP call** (payment confirmation, tracked separately: p99 < 3 s): the hold is pinned first (so the reaper can never return it while a payment may be in flight), then the payment is created and confirmed with the external provider. The idempotency key is passed to the PSP, which returns the original charge result for a repeated key (no double-charge). A timeout is not retried inline: the hold stays pinned and reconciliation retrieves the payment by its stored PSP ID to learn the outcome.
 4. **Confirm and publish**: On success the hold is confirmed (removed from the expiry index so it can never be returned to inventory), then `order.created` is published to Kafka. If the publish fails, the event goes to an outbox that reconciliation drains. The service returns "confirmed" to the user.
 
 **Circuit breakers** sit between the Reservation Service and both Redis (CB1) and the PSP (CB2). If either dependency degrades, the circuit breaker opens and returns a fast failure rather than cascading timeouts.
@@ -83,9 +83,8 @@ This is the hot path. Its design is optimized for sub-100ms latency per operatio
 ### 6. Order Worker (Kafka Consumer)
 
 - Consumes `order.created` events from Kafka
-- Checks Postgres for existing order by idempotency_key (`INSERT ... ON CONFLICT DO NOTHING`)
-- Writes the confirmed order to Postgres
-- Publishes `order.confirmed` event back to Kafka (consumed by Notification Service)
+- Checks Postgres for an existing order by (drop_id, idempotency_key) (`INSERT ... ON CONFLICT DO NOTHING`)
+- Writes the confirmed order to Postgres and, in the same transaction, an outbox row; a relay publishes `order.confirmed` to Kafka (consumed by Notification Service), so a crash between commit and publish cannot lose the notification
 - On max retries: publishes to Dead Letter Topic for manual review
 
 **Circuit breaker (CB3)** protects against Postgres unavailability — the Order Worker will retry with backoff and not cascade into a Kafka consumer crash.

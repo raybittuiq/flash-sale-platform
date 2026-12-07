@@ -24,7 +24,7 @@ Write region assignment is **per drop**, configured before the drop opens:
 Read traffic is served from the nearest region:
 - CDN cache: fully distributed (every POP serves cache hits)
 - Redis catalog cache: each region has its own Redis replica; reads are local
-- PostgreSQL: each region has a read replica; order confirmation reads go to the read replica
+- PostgreSQL: each region has a read replica; order confirmation reads go to the primary (a replica can lag the order that was just written); replicas serve catalog and analytics reads only
 
 ## Failover Process
 
@@ -41,7 +41,7 @@ Read traffic is served from the nearest region:
 **Data during failover:**
 - Reservation writes accepted in the old region but not yet replicated: Kafka events are replayed after failover (MirrorMaker 2 replicates Kafka cross-region with ~5s lag)
 - PostgreSQL: synchronous_commit ensures data is written before the region is considered failed; replication lag to standby is < 30s (RPO)
-- Redis inventory counter: may need manual reconciliation if the write-region Redis is unrecoverable. Mitigation: counter = `initial_inventory - confirmed_orders_count` from Postgres.
+- Redis inventory counter: may need manual reconciliation if the write-region Redis is unrecoverable. Mitigation: counter = `initial_inventory − non-voided PSP charges` (Postgres lags Kafka, so it is not used for this), with confirmed hold markers and void tombstones recreated as described in step 4.
 
 ## Alternatives Considered
 

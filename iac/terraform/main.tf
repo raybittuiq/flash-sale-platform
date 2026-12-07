@@ -7,7 +7,7 @@
  *
  * Defined below:
  *   - ElastiCache Redis, inventory cluster (counters, holds, idempotency keys, rate limits)
- *   - ElastiCache Redis, separate waiting-room cluster (16 primaries; keeps the queue
+ *   - ElastiCache Redis, separate waiting-room cluster (24 primaries; keeps the queue
  *     from ever slowing inventory decrements)
  *   - MSK (Managed Kafka) cluster (order.created topic)
  *   - RDS PostgreSQL Multi-AZ (orders source of truth)
@@ -15,6 +15,7 @@
  * Shown only as commented-out placeholders or not modelled here:
  *   - EKS node groups (reservation service, order worker, waiting room service)
  *   - CloudFront, the API gateway entry point and Route 53 latency routing
+ *   - Cross-region replication (ElastiCache Global Datastore, MSK MirrorMaker, RDS cross-region replica)
  *
  * The Redis auth tokens and database credentials are read from Secrets Manager, which
  * places them in Terraform state: keep the state backend encrypted and access-controlled.
@@ -104,6 +105,11 @@ resource "aws_elasticache_replication_group" "inventory" {
   engine_version       = "7.1"
   parameter_group_name = aws_elasticache_parameter_group.cluster_noeviction.name
 
+  # Automatic backups (RDS-style snapshots). AOF is not available with Multi-AZ automatic failover;
+  # the counter is re-derivable from PSP charges, so a snapshot is a convenience, not the source of truth.
+  snapshot_retention_limit = 1
+  snapshot_window          = "03:00-04:00"
+
   node_type                  = "cache.r7g.xlarge" # sized for command throughput, not memory: the keyspace is small
   automatic_failover_enabled = true
   multi_az_enabled           = true
@@ -125,7 +131,8 @@ resource "aws_elasticache_replication_group" "inventory" {
 }
 
 # Waiting room: write-throughput bound (ZADD NX), so it scales by primary count.
-# 16 primaries x ~100K ZADD/s = ~1.6M/s against the 500K/s peak join rate; ~1.5 GB of data in total.
+# The join script runs four commands, so a primary sustains ~60K joins/s: 24 primaries = ~1.4M/s,
+# ~1M/s after uneven hashing of 128 keys, against the 500K/s peak join rate. ~1.5 GB of data in total.
 resource "aws_elasticache_replication_group" "waiting_room" {
   replication_group_id = "${var.project_name}-${var.environment}-waiting-room"
   description          = "Waiting room sorted sets (128 logical shards)"
@@ -143,7 +150,7 @@ resource "aws_elasticache_replication_group" "waiting_room" {
   subnet_group_name  = aws_elasticache_subnet_group.main.name
   security_group_ids = [aws_security_group.redis.id]
 
-  num_node_groups         = 16
+  num_node_groups         = 24
   replicas_per_node_group = 1
 
   tags = local.common_tags
@@ -249,12 +256,11 @@ resource "aws_security_group" "redis" {
   vpc_id = data.aws_vpc.main.id
 
   ingress {
-    from_port   = 6379
-    to_port     = 6379
-    protocol    = "tcp"
-    description = "Redis from EKS nodes"
-    # In production: reference EKS node security group ID
-    cidr_blocks = [data.aws_vpc.main.cidr_block]
+    from_port       = 6379
+    to_port         = 6379
+    protocol        = "tcp"
+    description     = "Redis from EKS nodes"
+    security_groups = [var.app_security_group_id]
   }
 
   tags = local.common_tags
@@ -265,11 +271,11 @@ resource "aws_security_group" "kafka" {
   vpc_id = data.aws_vpc.main.id
 
   ingress {
-    from_port   = 9094
-    to_port     = 9094
-    protocol    = "tcp"
-    description = "Kafka (TLS only) from EKS nodes"
-    cidr_blocks = [data.aws_vpc.main.cidr_block]
+    from_port       = 9094
+    to_port         = 9094
+    protocol        = "tcp"
+    description     = "Kafka (TLS only) from EKS nodes"
+    security_groups = [var.app_security_group_id]
   }
 
   tags = local.common_tags
@@ -280,11 +286,11 @@ resource "aws_security_group" "rds" {
   vpc_id = data.aws_vpc.main.id
 
   ingress {
-    from_port   = 5432
-    to_port     = 5432
-    protocol    = "tcp"
-    description = "Postgres from EKS nodes"
-    cidr_blocks = [data.aws_vpc.main.cidr_block]
+    from_port       = 5432
+    to_port         = 5432
+    protocol        = "tcp"
+    description     = "Postgres from EKS nodes"
+    security_groups = [var.app_security_group_id]
   }
 
   tags = local.common_tags

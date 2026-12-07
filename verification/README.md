@@ -13,17 +13,38 @@ and, in every terminal state, that every paid user has a confirmed unit and no h
 python3 verification/reservation_model.py <units> <users> <attempts_per_user> <flags>
 ```
 
-Flags: `markers` (re-seed recreates confirmed hold markers), `recon_first` (reconcile before re-seeding), `voidmark` (void tombstone), `pinfirst` (pin before the PSP call), `quiet` (reconciliation and claim expiry wait for in-flight attempts). The 1-unit, 2-user, 2-attempt runs take about a minute each.
+Flags (each switches one design decision on, so its necessity can be tested):
+
+| Flag | Meaning |
+|---|---|
+| `pinfirst` | the hold is pinned before the PSP call (adopted) |
+| `markers` | the failover re-seed recreates `confirmed` hold markers for non-voided charges (adopted) |
+| `recon_first` | reconciliation runs to completion before the re-seed (adopted) |
+| `voidmark` | void tombstone, written by every refund path and checked by the reserve script and `Confirm` (adopted) |
+| `keeptomb` | the re-seed recreates tombstones for voided charges (adopted) |
+| `idxcheck` | the reserve script treats a missing hold key whose index entry still exists as already held (adopted) |
+| `quiet` | timing rules: reconciliation waits out the grace period, and the idempotency claim outlives an attempt (adopted) |
+| `nativettl` | adversarial environment: a hold key can expire natively before the reaper runs |
+| `replay_stale` | adversarial environment: the PSP replays the original success for a refunded charge's idempotency key |
+
+`ATT_LIMITS=2,1` gives user 0 two attempts and user 1 one, which keeps the interleavings that matter and shrinks the state space. The 1-unit/2-user runs take seconds to minutes.
+
+Adopted design: `pinfirst,markers,recon_first,voidmark,keeptomb,idxcheck,quiet`, checked with both adversarial environment flags on.
 
 | Design | Result |
 |---|---|
-| As first documented (no flags) | Violations: failover loses a paid user's unit, oversell after a stale `Confirm`, negative counter |
-| `markers,recon_first` only | Still violates: confirmed unit without a payment |
-| `markers,recon_first,voidmark` (adopted) | No violations (1 unit/2 users/2 attempts, and 2 units/3 users/1 attempt) |
-| `pinfirst,markers,recon_first,quiet` | No violations; shows a timing-based alternative also works |
-| Remove `markers`, or `recon_first`, from the adopted design | Violations return, so both are needed |
+| As first documented (no flags) | Violations: failover loses a paid user's unit, oversell after a stale `Confirm`, negative counter, and a user who paid, crashed and was refunded |
+| Adopted design, 1 unit / 2 users / 2 attempts, and 2 units / 3 users / 1 attempt | No violations |
+| Adopted design, 2 units / 2 users / 2 attempts | No violations |
+| Without `idxcheck` (2 units, `nativettl`) | A unit leaks: the hold key expires natively, the retry decrements again, and the reaper can never return the first |
+| Without `keeptomb` (`replay_stale`) | A refunded charge is re-confirmed after a failover (sold unit, refunded payment) |
+| Without `pinfirst` | A user who paid and then crashed is refunded because the reaper returned and resold the unit |
+| Without `markers` or without `recon_first` | Violations return at failover |
+| Without `quiet` | Reconciliation can release a hold while its payment is still in flight |
 
-The model covers one item and the Redis, PSP and reconciliation interactions. It does not model Kafka, Postgres batching, the waiting room or multi-region routing, so it supports the inventory/payment correctness claims only.
+The terminal check also fails any user who observed a successful payment but ended refunded without a unit.
+
+Not modeled here: the per-user unit cap (`active` marker), the 120 s key-TTL margin, PSP outage pin storms, multiple drops, or Redis-side script atomicity (assumed).
 
 ## Order pipeline model
 
@@ -33,7 +54,7 @@ The model covers one item and the Redis, PSP and reconciliation interactions. It
 python3 verification/order_pipeline_model.py <item_total> <paid_reservations> <flags>
 ```
 
-Flags: `count_new` (the guard counts rows actually inserted), `tomb_txn` (a refusal is recorded in the same transaction as the inserts).
+Flags: `count_new` (the guard counts rows actually inserted), `tomb_txn` (a refusal is recorded in the same transaction as the inserts). The model splits a failed batch per event, as the proposal specifies; it does not model the `order.confirmed` outbox or the partition-key unique index.
 
 | Design | Result |
 |---|---|

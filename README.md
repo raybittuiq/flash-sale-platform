@@ -69,8 +69,8 @@ Additional assumptions made:
 |---|---|---|
 | Inventory counter store | Redis `DECR` with Lua script | Atomic, sub-millisecond; avoids DB hot row |
 | Queue technology | Kafka | Already operated; supports replay, ordered partitions |
-| Waiting room | Virtual queue backed by sharded Redis sorted sets (score = arrival time + jitter) | O(log N) enqueue; 16 primaries (≈1.6M ZADD/s) cover the 500K/s peak, approximate FIFO, no DB involved; position polls are CDN-cached |
-| Hold release | Expiry-index sorted set swept by a reaper; `Confirm` / `Pin` after payment | Durable and idempotent; keyspace expiry events are lossy and arrive after the key is gone |
+| Waiting room | Virtual queue backed by sharded Redis sorted sets (score = arrival time + jitter) | O(log N) enqueue; 24 primaries (≈1M joins/s after shard imbalance, ~2x headroom) cover the 500K/s peak, approximate FIFO, no DB involved; position polls are CDN-cached |
+| Hold release | Expiry-index sorted set swept by a reaper; the hold is pinned before the PSP call and confirmed after it | Durable and idempotent; keyspace expiry events are lossy and arrive after the key is gone |
 | Payment idempotency | UUID idempotency key per reservation, stored in Redis + sent to PSP | Prevents double-charge on retry |
 | Consistency model | Strong for inventory decrement; eventual for read counts | Covers the strict guarantees; allows cache reads for browse |
 | Multi-region write strategy | Single write-leader per drop (item-level routing); replicas read-only | Avoids split-brain on inventory; acceptable for 99.95% SLO |
@@ -153,7 +153,7 @@ BASE_URL=https://staging.example.com TARGET_RPS=5000 k6 run scripts/load_test.js
 BASE_URL=https://staging.example.com k6 run -e PROFILE=soak scripts/load_test.js  # soak
 BASE_URL=https://staging.example.com k6 run -e PROFILE=stress scripts/load_test.js
 
-# Arrival-rate model (iterations/sec, not VUs). TARGET_RPS is per k6 instance (default 5000);
+# Request-rate model (req/sec, not VUs), split 50:1 reads to writes. TARGET_RPS is per k6 instance (default 5000);
 # the 500K/sec peak needs ~100 instances (k6 operator). Spike: ramp in 30s, hold 5 min, ramp down.
 # Outputs: p50, p95, p99 latency; reservation success rate; error rate
 ```

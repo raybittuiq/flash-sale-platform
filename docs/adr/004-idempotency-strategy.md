@@ -16,8 +16,8 @@ Generate a **UUID idempotency key** per reservation attempt. This key is:
 1. Generated client-side on the first "Reserve" click (stored in `localStorage` for the session)
 2. Sent with every reservation request to the Reservation Service
 3. Stored in Redis with the reservation result (24-hour TTL)
-4. Passed to the PSP as the PSP's idempotency key
-5. Written to the Postgres orders table as a unique column
+4. Passed to the PSP as the PSP's idempotency key in its server-derived form (a hash of user, drop and client key), never the raw client value
+5. Written to the Postgres orders table, unique together with `drop_id` (a unique index on a partitioned table must include the partition key)
 6. Included in every Kafka event for the order pipeline
 
 7. Used, together with the authenticated user and the drop, to derive the `reservation_id` deterministically (e.g., UUIDv5), so the inventory Lua script can recognise a retry of the same reservation and skip the decrement
@@ -28,14 +28,14 @@ The scope of one idempotency key is one reservation attempt for one user for one
 
 ```
 Request arrives with idempotency_key →
-  Redis GET idempotency:{user_id}:{key} →   (scoped by the authenticated user)
+  Redis GET idempotency:{drop_id}:{user_id}:{key} →   (scoped by the authenticated user)
     Hit: return cached result immediately (no processing)
     Miss:
-      SET idempotency:{user_id}:{key} = "processing" (NX, EX 30s) → lock
+      SET idempotency:{drop_id}:{user_id}:{key} = "processing" (NX, EX 30s) → lock
       If lock fails: another request with same key is in-flight →
         wait and return "pending" (client retries after 1s)
       Process reservation →
-      SET idempotency:{user_id}:{key} = {result_json} (EX 86400)
+      SET idempotency:{drop_id}:{user_id}:{key} = {result_json} (EX 86400)
 ```
 
 The `NX` (set if not exists) on the lock prevents two simultaneous requests with the same key from both processing.
@@ -55,7 +55,7 @@ The Order Worker may receive the same `order.created` Kafka event multiple times
 ```sql
 INSERT INTO orders (reservation_id, user_id, item_id, psp_charge_id, idempotency_key, ...)
 VALUES (...)
-ON CONFLICT (idempotency_key) DO NOTHING;
+ON CONFLICT (drop_id, idempotency_key) DO NOTHING;
 ```
 
 If the conflict fires, the row already exists — the event is a duplicate and is safely discarded. A reservation refused because the per-item total is already sold is stored as a `refused` row under the same key in the same transaction, so a redelivered event cannot be refused (and refunded) twice.

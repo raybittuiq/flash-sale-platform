@@ -1,7 +1,7 @@
 stateDiagram-v2
     [*] --> WaitingRoom : User requests access
 
-    WaitingRoom --> RateLimited : Per-user limit exceeded
+    WaitingRoom --> RateLimited : Edge rate limit exceeded
     WaitingRoom --> TokenIssued : Slot available → entry token issued
 
     RateLimited --> [*] : 429 response
@@ -18,22 +18,23 @@ stateDiagram-v2
 
     SoldOut --> [*] : 410 Gone
 
-    HoldCreated --> PaymentPending : Hold TTL started (10 min)
+    HoldCreated --> HoldExpired : Hold passes expiry before checkout starts
+    HoldCreated --> PaymentPending : Checkout starts, hold is pinned before the PSP call
 
     PaymentPending --> PaymentFailed : PSP definitive error
     PaymentPending --> PaymentUnknown : PSP timeout (outcome unknown)
-    PaymentPending --> HoldExpired : TTL passes before PSP responds
+    PaymentPending --> Reconciliation : Pod crash or stall, hold stays pinned
     PaymentPending --> PaymentConfirmed : PSP returns charge_id
 
     PaymentFailed --> HoldReleased_Fail : Release (INCR inventory, idempotent)
     HoldReleased_Fail --> [*] : 402 / 500 to user, retry eligible
 
     HoldExpired --> InventoryReleased : Reaper returns the unit
-    InventoryReleased --> [*] : User back to waiting room, any late charge is voided
+    InventoryReleased --> [*] : User back to waiting room, no charge was made
 
-    PaymentUnknown --> Reconciliation : Pin hold (reaper cannot release it)
+    PaymentUnknown --> Reconciliation : Hold already pinned, resolved after 60 s grace
 
-    PaymentConfirmed --> HoldConfirmed : Confirm hold (cannot expire or be reaped)
+    PaymentConfirmed --> HoldConfirmed : Confirm hold (settled)
     HoldConfirmed --> EventPublished : Kafka order.created published
     HoldConfirmed --> Reconciliation : Kafka publish failed (outbox)
     EventPublished --> OrderPersisted : Order Worker inserts to Postgres
