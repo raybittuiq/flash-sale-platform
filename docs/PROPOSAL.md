@@ -100,10 +100,10 @@ All static assets, catalog pages, and event detail pages are cached at the CDN. 
 
 The waiting room is the first line of defense against the thundering herd. When a drop goes live:
 
-1. **Join** — after the bot challenge, `POST /waiting-room/join` does `ZADD NX` into one of 128 sorted sets (member = user ID, or a device ID before login; shard = hash(member) % 128, so the same user always lands on the same shard and `NX` gives exactly one place per user/device; score = `arrival_ms + random(0, 500)`) and returns a **signed ticket** containing that score. This is the only per-user write at arrival.
+1. **Join** — after the bot challenge, `POST /waiting-room/join` does `ZADD NX` into one of 128 sorted sets (member = user ID, or a device ID before login; shard = hash(member) % 128, so the same user always lands on the same shard and `NX` gives exactly one place per user/device; score = Redis `TIME` in ms + `random(0, 500)`, computed inside the join script and clamped above that shard's copy of the watermark, so a pod with a skewed clock can never mint a ticket that jumps the queue) then reads the stored score back with `ZSCORE` and returns a **signed ticket** containing it. A repeated join therefore returns the original place and never a fresh random score, so a user cannot hold two tickets with different positions. This is the only per-user write at arrival.
 2. **Status (CDN-cached)** — `GET /waiting-room/status` returns one small public object, `{admitted_up_to_score, admit_rate, state}` (`state` is `open`, `paused` or `sold_out`), identical for every user and cached at the CDN for 2 seconds. The client computes its own position from its ticket score, so 10M waiting users cost the origin nothing. Polling is adaptive: every ~30 s when far back, every 2 s near the front, always with jitter (10M users at a 20 s average interval is 500K requests/sec, all CDN hits).
-3. **Admission** — a **slot dispatcher** runs every 100 ms and advances `admitted_up_to_score` just far enough to admit `N/10` more users (it counts them with one `ZCOUNT` per shard per tick, ~1.3K ops/sec). `N = min(reservation-service capacity, PSP rate cap ÷ expected conversion rate)`, and it is cut back while Kafka consumer lag or the error rate is rising. Admission is also bounded by inventory: it pauses once the entry tokens outstanding exceed remaining units × 1.5 (some admitted users abandon), so we never admit far more people than there are units. When the counter is 0 and no live hold can still return a unit, `state` flips to `sold_out` and all 10M waiting clients show "sold out" from the CDN cache instead of waiting or calling `enter`.
-4. **Claim** — when a client sees its score at or below the watermark, it calls `POST /waiting-room/enter` with its ticket. The service checks the signature and watermark and mints an **entry token** (signed JWT, 5-minute TTL, bound to user + device, one per ticket via `SET NX`). Only admitted users ever reach this endpoint, about N per second.
+3. **Admission** — a **slot dispatcher** runs every 100 ms and advances `admitted_up_to_score` just far enough to admit `N/10` more users (it counts them with one `ZCOUNT` per shard per tick, ~1.3K ops/sec) and copies the new watermark to every shard so the join script can clamp against it. `N = min(reservation-service capacity, PSP rate cap ÷ expected conversion rate)`, and it is cut back while Kafka consumer lag or the error rate is rising. Admission is also bounded by inventory: it pauses once the entry tokens outstanding exceed remaining units × 1.5 (some admitted users abandon), so we never admit far more people than there are units. When the counter is 0 and no live hold can still return a unit, `state` flips to `sold_out` and all 10M waiting clients show "sold out" from the CDN cache instead of waiting or calling `enter`.
+4. **Claim** — when a client sees its score at or below the watermark, it calls `POST /waiting-room/enter` with its ticket. The service checks the signature and watermark and mints an **entry token** (signed JWT, 5-minute TTL, bound to user + device, one per user/device via `SET NX entered:{drop_id}:{member}`; the minted token is stored under that key, so a client whose response was lost gets the same token back, and a token that expires unused spends the ticket: the user re-joins at the back). Only admitted users ever reach this endpoint, about N per second.
 5. Only users holding a valid entry token can hit `/reserve`. The API gateway validates the token at the edge — no origin request for invalid or expired tokens.
 
 This converts an uncontrolled stampede into a metered flow. It also gives a natural kill switch: stop issuing entry tokens to pause the sale.
@@ -141,7 +141,7 @@ For inventory count reads (the "X remaining" display), the API gateway coalesces
 -- KEYS[3] = "holds:{drop_id}:item_id"        expiry index (sorted set, score = unix expiry time)
 -- KEYS[4] = "drop:{drop_id}:floor"           optional safety-stock floor (kill switch); absent = 0
 -- KEYS[5] = "void:{drop_id}:reservation_id"  tombstone written when a charge was voided
--- ARGV    = ttl_seconds (600), user_id, reservation_id, expiry_unix
+-- ARGV    = ttl_seconds (600), user_id, reservation_id   (expiry is computed from Redis TIME, so pod clock skew cannot change a hold)
 if redis.call('EXISTS', KEYS[5]) == 1 then
     return {0, "VOIDED"}         -- this reservation's charge was voided: caller must use a new idempotency key
 end
@@ -157,7 +157,7 @@ end
 
 redis.call('DECR', KEYS[1])
 redis.call('SETEX', KEYS[2], tonumber(ARGV[1]), ARGV[2])
-redis.call('ZADD', KEYS[3], tonumber(ARGV[4]), ARGV[3])
+redis.call('ZADD', KEYS[3], redis.call('TIME')[1] + tonumber(ARGV[1]), ARGV[3])
 return {1, "OK"}
 ```
 
@@ -166,7 +166,7 @@ This runs as a single atomic operation in Redis. No race condition is possible �
 - The `inventory:{drop_id}:item_id` counter is pre-seeded before the drop goes live (e.g., `SET inventory:{drop123}:item456 50000`)
 - Each successful decrement creates a **hold record** (`hold:{drop_id}:reservation_id`, 10-minute TTL) and an entry in the per-item **expiry index** (`holds:{drop_id}:item_id`, a sorted set scored by expiry time). The hold key is the lookup/audit record; the index exists because Redis cannot be asked "which keys are about to expire", while a sorted set can be range-queried by time.
 - The `{drop_id}` hash tag puts the counter, hold and index in the same Redis Cluster slot. Multi-key Lua scripts require this; without it Redis rejects the script with `CROSSSLOT`.
-- `reservation_id` is derived deterministically from the idempotency key (e.g., UUIDv5). A retry of the same request therefore hits the `EXISTS` check at the top of the script instead of decrementing a second time — even if the first attempt crashed right after the decrement. A retry that sees `ALREADY_HELD` skips the decrement and resumes at the PSP call, which is itself idempotent (same key, same result), so a retry after a crash, a timeout or a `Pin` can never double-sell or double-charge.
+- `reservation_id` is derived deterministically from `(user_id, drop_id, idempotency_key)` (e.g., UUIDv5). A retry of the same request therefore hits the `EXISTS` check at the top of the script instead of decrementing a second time — even if the first attempt crashed right after the decrement. A retry that sees `ALREADY_HELD` skips the decrement and resumes at the PSP call, which is itself idempotent (same key, same result), so a retry after a crash, a timeout or a `Pin` can never double-sell or double-charge.
 - **Payment succeeds → `Confirm`**: removes the hold from the expiry index and marks the hold `confirmed` (24 h TTL, same as the idempotency key). It is marked, not deleted, so a late retry still sees the hold and cannot decrement again, and the reaper can never return a paid unit. `Confirm` is idempotent, also accepts a pinned (`pending_psp`) hold, and refuses a reservation that has a void tombstone. It fails only when no hold exists at all — it expired and was reaped while the charge was in flight — and then the service voids/refunds that charge and tells the user.
 - **Payment definitively fails → `Release`**: in one atomic script, removes the hold and index entry and increments the counter. It does nothing if the hold is already settled, so it is safe to call twice and a confirmed hold is never released.
 - **Void tombstone**: before reconciliation releases a pinned hold that has no charge, or voids/refunds a charge, it writes `void:{drop_id}:reservation_id` (24 h). The reserve script and `Confirm` both refuse a tombstoned reservation, so a stale or retried attempt can never confirm a unit whose charge was voided (a sold unit with a refunded payment). The user retries with a new idempotency key. Reconciliation also acts on a pinned hold only after a grace period longer than the maximum attempt duration (60 s against the 8 s gateway deadline).
@@ -223,7 +223,7 @@ Do **not** partition by `item_id` — that would create a hot partition for a po
 
 **Idempotency**
 
-Each reservation attempt carries a client-generated UUID idempotency key (ADR 004), claimed in Redis as `idempotency:{key}` with `SET … NX EX 30` before any inventory is touched; the final result replaces the claim (24 h TTL). The 3-attempts-per-user cap is a separate counter (`attempts:{drop_id}:{user_id}`), so several attempts never collide on one key; it is incremented only when a new key is claimed, never by a retry of an existing one. The key is:
+Each reservation attempt carries a client-generated UUID idempotency key (ADR 004), claimed in Redis as `idempotency:{user_id}:{key}` with `SET … NX EX 30` before any inventory is touched (scoped by the authenticated user, so one user can neither read another user's cached result nor block their key; the value sent to the PSP is a server-derived hash of user, drop and client key, never the raw client value); the final result replaces the claim (24 h TTL). The 3-attempts-per-user cap is a separate counter (`attempts:{drop_id}:{user_id}`), so several attempts never collide on one key; it is incremented only when a new key is claimed, never by a retry of an existing one. The key is:
 1. Sent to the PSP as the idempotency key on the charge call
 2. Stored in Postgres with the order record
 3. Checked before any retry — if a record exists for this key, return the existing result without re-processing
@@ -418,7 +418,7 @@ Thresholds are failure rates over a window with a minimum call volume, not fixed
 ```
 1. User clicks "Reserve" →
 2. Frontend generates idempotency_key = UUID (stored in localStorage) →
-3. Reservation Service claims the key in Redis: SET idempotency:{key} "processing" NX EX 30
+3. Reservation Service claims the key in Redis: SET idempotency:{user_id}:{key} "processing" NX EX 30
    - Key holds a final result → return it (no processing)
    - Key is "processing" → another request is in flight; return 202 pending, client retries after 1s
    - Claimed → proceed (the claim comes first, so a retry can never decrement twice) →
@@ -426,7 +426,7 @@ Thresholds are failure rates over a window with a minimum call volume, not fixed
 5. Call PSP with idempotency_key as PSP idempotency header →
 6. PSP returns psp_charge_id → Confirm the hold (settled; the reaper can no longer release it) →
 7. Publish order.created to Kafka (with idempotency_key); if the publish fails, write it to an outbox (a Redis list) that reconciliation drains; Redis is not durable, so the PSP charge — whose metadata carries reservation, user, item and drop — is the ultimate source reconciliation uses to rebuild a lost event →
-8. Store the final result under idempotency:{key} (24h TTL) and respond to the user →
+8. Store the final result under idempotency:{user_id}:{key} (24h TTL) and respond to the user →
 9. Order Worker checks Postgres: does an order with this idempotency_key exist?
    - Yes → skip (Kafka at-least-once + idempotent consumer = exactly-once effect)
    - No → INSERT order record
@@ -445,7 +445,7 @@ Thresholds are failure rates over a window with a minimum call volume, not fixed
 | Payment succeeded, order write failed | PSP returns charge_id, but the Kafka publish or the Postgres insert fails | Kafka publish fails: event goes to an outbox that reconciliation re-publishes (charge and idempotency key are known). Postgres insert fails: Order Worker retries; idempotency key prevents re-charge or duplicate order; dead-letter queue for manual review after 5 retries |
 | Reservation TTL expired during payment | Hold passes its expiry score in `holds:{drop_id}:item_id` | Reaper returns the unit. The PSP timeout (5 s) is far below the TTL (10 min), so this is rare; if a charge still succeeds late, `Confirm` finds the hold gone, the charge is voided/refunded and the user is sent back to the waiting room |
 | Queue consumer crash mid-processing | Kafka offset not committed | Consumer group rebalance; event reprocessed (idempotency prevents duplicate order) |
-| PSP timeout, outcome unknown | No response within 5s | Pin the hold (the reaper cannot release it); store the event in the reconciliation queue; async PSP status check by idempotency key; if a charge exists → `Confirm` and create the order; if no charge → `Release` the hold |
+| PSP timeout, outcome unknown | No response within 5s | Pin the hold (the reaper cannot release it); store the event in the reconciliation queue; async PSP status check by idempotency key; if a charge exists → `Confirm` and create the order; if no charge → write the void tombstone, then `Release` the hold (reconciliation acts only after the 60 s grace period) |
 | Redis node failure | Redis Cluster detects and elects new primary | < 30s failover; in-flight reservations during this window may fail (returned as 503, user retries). Replication is asynchronous, so the new primary can be missing the last second of decrements: token issuance stays paused and the counter is re-derived before reopening (see below) |
 | Database write failure | Postgres returns error | Order Worker retries with backoff; falls back to dead-letter topic after max retries; reconciliation job detects and alerts |
 
@@ -458,7 +458,7 @@ Thresholds are failure rates over a window with a minimum call volume, not fixed
 - Pause the drop: no new entry tokens, and existing tokens are rejected at the gateway so no new `/reserve` can race the re-seed. Then wait for in-flight payments to drain (longer than the 5 s PSP timeout).
 - Run reconciliation to completion first: resolve every pinned hold and void every orphan charge (a charge whose unit was already returned and resold). Otherwise two charges can exist for one unit and the formula below goes negative.
 - Re-seed the counter as `initial_inventory − (non-voided charges at the PSP)` and, in the same step, recreate a `confirmed` hold marker for the reservation behind every non-voided charge. The markers matter: idempotency keys are lost with Redis, so without them a paid user's retry would see SOLD_OUT (and be refunded) or take a second unit. Unpaid holds are lost on purpose: their owners re-reserve, and a late successful charge is voided because `Confirm` finds no hold.
-- Final guard in Postgres: the Order Worker inserts orders in batches and, in the same transaction, runs `UPDATE item_inventory SET sold = sold + n WHERE item_id = ? AND sold + n <= total`. This is one update per batch (not per order), so the hot-row problem does not return. Orders that would exceed the total are dead-lettered and refunded.
+- Final guard in Postgres: the Order Worker inserts orders in batches and, in the same transaction, runs `UPDATE item_inventory SET sold = sold + n WHERE item_id = ? AND sold + n <= total`, where `n` is the number of rows actually inserted (`INSERT … ON CONFLICT DO NOTHING … RETURNING`), so duplicate events cannot inflate `sold` and trigger false refusals later. This is one update per batch (not per order), so the hot-row problem does not return. An order that does not fit is stored as a `refused` row under the same idempotency key **in the same transaction**, so a redelivered event hits `ON CONFLICT` instead of being refused and refunded a second time; one refund job keyed by that idempotency key issues exactly one PSP refund.
 
 ---
 
@@ -477,7 +477,7 @@ For the inventory decrement (the write that matters most), we use a **single wri
 - Target RTO: 5 minutes (automated) for region failure
 - Target RPO: 30 seconds (Postgres streaming replication lag to standby)
 - The waiting room follows the same single-write-region rule: its Redis cluster lives in the drop's write region, other regions forward join/enter calls (≈80–130 ms, outside the 500 ms hold-step target), and status polls come from the global CDN.
-- Tickets are signed and carry their own score, so after a region failover the new waiting-room cluster can honor every existing ticket without having the old sorted sets and the queue order is preserved. Only the one-ticket-per-user dedupe set is lost, and the `SET NX` per ticket at `enter` rebuilds it.
+- Tickets are signed and carry their own score, so after a region failover the new waiting-room cluster can honor every existing ticket without having the old sorted sets and the queue order is preserved. Only the one-ticket-per-user dedupe set is lost; a user who re-joins after the failover then holds two valid tickets, and the per-user `SET NX` at `enter` ensures they still mint only one token.
 
 **Data Replication:**
 - PostgreSQL: streaming replication to standby in another AZ (synchronous for the last WAL record before commit — RPO approaches 0 within a region); async replication to cross-region read replica
@@ -504,7 +504,7 @@ Each constraint from the brief, the load it creates, where that load lands and t
 | 50K inventory units | At most 50K live holds, 50K expiry-index entries | Inventory Redis | Trivial |
 | PSP rate limit ≈5K/sec, 5 s timeout | Charges capped at 4,500/sec, so 50K units are paid in ≥11 s; in-flight ≈ rate × latency = 4,500 × 2 s ≈ 9K (≈22K worst case at the 5 s timeout) | Per-pod bulkheads, circuit breaker, global token bucket | By design the PSP is never exceeded |
 | Order pipeline | ≤4,500 events/sec × ~1 KB ≈ 4.5 MB/sec | Kafka: 64 partitions (~64 MB/sec) | >10x |
-| Order persistence | ≤4,500 inserts/sec in batches of 100–500 ≈ 10–45 transactions/sec | Postgres behind PgBouncer | >10x |
+| Order persistence | ≤4,500 inserts/sec in batches of 100–500 ≈ 9–45 transactions/sec | Postgres behind PgBouncer | >10x |
 | Hold recycling | Up to 4,000 releases/sec; 50K simultaneous expiries drain in ≈13 s | Reaper, inventory Redis | Adequate |
 | p99 < 500 ms on the hold step | Gateway JWT check ≈5 ms + app ≈10 ms + 3–4 same-AZ Redis calls ≈1–2 ms each ≈ well under 100 ms typical; cross-region forwarding adds 80–130 ms | Reservation Service, inventory Redis | ≈3x against 500 ms |
 | 99.95% availability (≈262 min/yr) | Multi-AZ everywhere; Redis failover < 30 s; Postgres failover 30–60 s (off the hot path) | See 3.8 | One region failure at the 5 min RTO uses ~2% of the budget |

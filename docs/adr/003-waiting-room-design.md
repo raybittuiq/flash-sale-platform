@@ -14,7 +14,7 @@ Without traffic shaping at the edge, 10M simultaneous users hit the reservation 
 
 Implement a **virtual waiting room** backed by a **Redis Sorted Set**:
 - Member: `user_id` (or a device-fingerprint-based ID for pre-auth users) — never a per-session ID, so `ZADD NX` really gives one place per user
-- Score: `arrival_timestamp_ms + random(0, 500)` (adds jitter within the same 500ms arrival window)
+- Score: Redis `TIME` in ms + `random(0, 500)` (jitter within the same 500ms arrival window), computed inside the join script and clamped above the shard's copy of the watermark so a skewed pod clock cannot jump the queue
 - The room is split into **128 sorted sets** (`wr:{drop_id:n}`, n = hash(member) % 128, so one user always maps to one shard) on a **dedicated waiting-room Redis Cluster** of 16 primaries, separate from the inventory cluster, so write load scales with the number of primaries
 - **Join**: `ZADD NX` (one place per user/device) and a **signed ticket** carrying the score is returned
 - **Status**: a public `{admitted_up_to_score, admit_rate, state}` object (`state` = open, paused or sold_out), cached at the CDN for 2 s, from which each client computes its own position and learns of a sell-out without any per-user work
@@ -41,7 +41,7 @@ Entry tokens:
 ## Rationale for Redis Sorted Set
 
 - `ZADD` is O(log N): 10M members → ~23 operations per insert. One Redis primary handles ~100K ZADD/sec. The brief's peak is 500K requests/sec in total, so joins arrive at ≤500K/sec and 10M members take at least 20 seconds to accumulate. Sharding across 128 sorted sets on 16 primaries gives ≈1.6M ZADD/sec, about 3x headroom. Throughput is limited by the number of primaries (each runs commands on one thread), not by the number of keys.
-- Tickets are signed and carry their score, so the queue survives losing the sorted sets (for example on a region failover): existing tickets stay valid against the watermark and only the dedupe set is rebuilt at `enter`.
+- Tickets are signed and carry their score, so the queue survives losing the sorted sets (for example on a region failover): existing tickets stay valid against the watermark and only the dedupe set is lost. A user who re-joins afterwards holds two valid tickets, so `enter` dedupes per user/device (`SET NX entered:{drop_id}:{member}`), not per ticket.
 - Position is never looked up per user: the client computes it from its ticket score and the cached status object, so there is no per-poll Redis read.
 - The dispatcher advances the watermark with one `ZCOUNT` per shard per 100 ms tick (≈1.3K ops/sec): cheap at any queue size.
 - Total memory: 10M members × ~150 bytes (member, score, skip-list overhead) ≈ 1.5 GB, about 12 MB per shard. Replicated via Redis Cluster for HA.

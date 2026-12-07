@@ -39,7 +39,7 @@ stateDiagram-v2
     EventPublished --> OrderPersisted : Order Worker inserts to Postgres
 
     Reconciliation --> HoldConfirmed : PSP shows a charge, so Confirm and re-publish
-    Reconciliation --> HoldReleased_Fail : PSP shows no charge, so Release
+    Reconciliation --> HoldReleased_Fail : PSP shows no charge, so tombstone then Release
 
     OrderPersisted --> Confirmed : User notified (email/SMS)
     Confirmed --> [*] : Terminal success state

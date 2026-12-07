@@ -235,7 +235,9 @@ kubectl logs -l app=order-worker --tail=100
 **Step 4: Release stuck holds** (only if the PSP confirms no charge exists for the reservation)
 
 Never `INCR` the counter by hand: if the reaper or a retry also releases the same hold, the unit is counted twice and inventory is inflated. Use the same atomic, idempotent release the service uses (it removes the hold and returns the unit only if the hold is still unsettled or `pending_psp`):
+Write the void tombstone **first** (so a stale or retried attempt can never confirm this reservation afterwards), wait at least the 60 s reconciliation grace period since the hold was pinned, then release:
 ```bash
+redis-cli SET "void:{drop_id}:{reservation_id}" 1 EX 86400
 redis-cli EVAL "
 local indexed = redis.call('ZREM', KEYS[3], ARGV[1])
 local state   = redis.call('GET', KEYS[1])

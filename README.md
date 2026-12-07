@@ -104,6 +104,7 @@ flash-sale-platform/
 ├── pdf/                             ← PDF copies of the README, proposal, runbook, walkthrough and ADRs
 ├── verification/
 │   ├── reservation_model.py         ← Exhaustive model check of the hold / payment / failover protocol
+│   ├── order_pipeline_model.py      ← Exhaustive model check of the Kafka → Order Worker → Postgres path
 │   └── README.md                    ← What it checks and the results
 ├── scripts/
 │   ├── load_test.js                 ← k6 load test script (spike / soak / stress)
