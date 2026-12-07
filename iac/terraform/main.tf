@@ -5,14 +5,19 @@
  * Fill in variable values via terraform.tfvars or environment variables.
  * No secrets should be hardcoded here — use AWS Secrets Manager or Vault.
  *
- * Resources provisioned:
- *   - EKS cluster (reservation service, order worker, waiting room service)
- *   - ElastiCache Redis Cluster (inventory counters, waiting room, idempotency)
+ * Defined below:
+ *   - ElastiCache Redis, inventory cluster (counters, holds, idempotency keys, rate limits)
+ *   - ElastiCache Redis, separate waiting-room cluster (16 primaries; keeps the queue
+ *     from ever slowing inventory decrements)
  *   - MSK (Managed Kafka) cluster (order.created topic)
  *   - RDS PostgreSQL Multi-AZ (orders source of truth)
- *   - CloudFront distribution (CDN + edge cache)
- *   - Application Load Balancer (API gateway entry point)
- *   - Route 53 latency-based routing (multi-region)
+ *
+ * Shown only as commented-out placeholders or not modelled here:
+ *   - EKS node groups (reservation service, order worker, waiting room service)
+ *   - CloudFront, the API gateway entry point and Route 53 latency routing
+ *
+ * The Redis auth tokens and database credentials are read from Secrets Manager, which
+ * places them in Terraform state: keep the state backend encrypted and access-controlled.
  */
 
 terraform {
@@ -78,26 +83,47 @@ data "aws_subnets" "private" {
 # ─── ElastiCache Redis Cluster ───
 resource "aws_elasticache_replication_group" "inventory" {
   replication_group_id = "${var.project_name}-${var.environment}-inventory"
-  description          = "Inventory counters, waiting room, idempotency keys"
+  description          = "Inventory counters, holds, idempotency keys, rate limits"
 
-  node_type            = "cache.r7g.xlarge" # 32GB RAM; fits 10M waiting room entries + inventory counters
-  num_cache_clusters   = 3                  # 1 primary + 2 replicas (Multi-AZ)
+  node_type                  = "cache.r7g.xlarge" # sized for command throughput, not memory: the keyspace is small
   automatic_failover_enabled = true
-  multi_az_enabled     = true
+  multi_az_enabled           = true
   at_rest_encryption_enabled = true
   transit_encryption_enabled = true
 
   # Auth token sourced from AWS Secrets Manager — never hardcoded.
   auth_token = data.aws_secretsmanager_secret_version.redis_auth.secret_string
 
-  subnet_group_name    = aws_elasticache_subnet_group.main.name
-  security_group_ids   = [aws_security_group.redis.id]
+  subnet_group_name  = aws_elasticache_subnet_group.main.name
+  security_group_ids = [aws_security_group.redis.id]
 
-  # Cluster mode for horizontal sharding of hot inventory keys.
-  cluster_mode {
-    num_node_groups         = 6  # 6 shards; each shard primary + replica
-    replicas_per_node_group = 1
-  }
+  # Cluster mode: idempotency keys and rate-limit counters spread across shards; the
+  # counter, holds and expiry index of one drop share a {drop_id} hash tag and so live on one.
+  num_node_groups         = 6 # 6 shards; each shard primary + replica
+  replicas_per_node_group = 1
+
+  tags = local.common_tags
+}
+
+# Waiting room: write-throughput bound (ZADD NX), so it scales by primary count.
+# 16 primaries x ~100K ZADD/s = ~1.6M/s against the 500K/s peak join rate; ~1.5 GB of data in total.
+resource "aws_elasticache_replication_group" "waiting_room" {
+  replication_group_id = "${var.project_name}-${var.environment}-waiting-room"
+  description          = "Waiting room sorted sets (128 logical shards)"
+
+  node_type                  = "cache.r7g.large"
+  automatic_failover_enabled = true
+  multi_az_enabled           = true
+  at_rest_encryption_enabled = true
+  transit_encryption_enabled = true
+
+  auth_token = data.aws_secretsmanager_secret_version.waiting_room_redis_auth.secret_string
+
+  subnet_group_name  = aws_elasticache_subnet_group.main.name
+  security_group_ids = [aws_security_group.redis.id]
+
+  num_node_groups         = 16
+  replicas_per_node_group = 1
 
   tags = local.common_tags
 }
@@ -114,8 +140,8 @@ resource "aws_msk_cluster" "orders" {
   number_of_broker_nodes = 6 # 2 brokers per AZ; 3 AZs
 
   broker_node_group_info {
-    instance_type   = "kafka.m5.4xlarge"
-    client_subnets  = data.aws_subnets.private.ids
+    instance_type  = "kafka.m5.4xlarge"
+    client_subnets = data.aws_subnets.private.ids
     storage_info {
       ebs_storage_info {
         volume_size = 1000 # GB
@@ -136,18 +162,20 @@ resource "aws_msk_cluster" "orders" {
 
 # ─── RDS PostgreSQL Multi-AZ ───
 resource "aws_db_instance" "orders" {
-  identifier     = "${var.project_name}-${var.environment}-orders"
-  engine         = "postgres"
-  engine_version = "16.2"
-  instance_class = "db.r7g.2xlarge"
-  storage_type   = "gp3"
-  allocated_storage = 500  # GB; autoscaling enabled
-  storage_encrypted = true
+  identifier            = "${var.project_name}-${var.environment}-orders"
+  engine                = "postgres"
+  engine_version        = "16.2"
+  instance_class        = "db.r7g.2xlarge"
+  storage_type          = "gp3"
+  allocated_storage     = 500  # GB
+  max_allocated_storage = 1000 # GB; enables storage autoscaling
+  deletion_protection   = true
+  storage_encrypted     = true
 
-  multi_az               = true
+  multi_az                = true
   backup_retention_period = 7
-  backup_window          = "03:00-04:00"
-  maintenance_window     = "sun:05:00-sun:06:00"
+  backup_window           = "03:00-04:00"
+  maintenance_window      = "sun:05:00-sun:06:00"
 
   # Credentials from Secrets Manager — never hardcoded.
   username = jsondecode(data.aws_secretsmanager_secret_version.db_credentials.secret_string)["username"]
@@ -159,7 +187,8 @@ resource "aws_db_instance" "orders" {
   # Performance Insights for query analysis during drops.
   performance_insights_enabled = true
 
-  # Synchronous commit: durability before the reservation service returns.
+  # synchronous_commit = on (see the parameter group): every committed order is durable.
+  # Orders are written by the Order Worker, off the reservation hot path.
   parameter_group_name = aws_db_parameter_group.postgres_orders.name
 
   tags = local.common_tags
@@ -174,14 +203,17 @@ resource "aws_db_parameter_group" "postgres_orders" {
     value = "on"
   }
 
+  # Static parameters: applied at the next reboot. Order Workers connect through PgBouncer.
   parameter {
-    name  = "max_connections"
-    value = "500"
+    name         = "max_connections"
+    value        = "500"
+    apply_method = "pending-reboot"
   }
 
   parameter {
-    name  = "shared_buffers"
-    value = "8GB"
+    name         = "shared_buffers"
+    value        = "{DBInstanceClassMemory/32768}" # 25% of instance memory, in 8 KB pages
+    apply_method = "pending-reboot"
   }
 }
 
@@ -212,18 +244,10 @@ resource "aws_security_group" "kafka" {
   vpc_id = data.aws_vpc.main.id
 
   ingress {
-    from_port   = 9092
-    to_port     = 9092
-    protocol    = "tcp"
-    description = "Kafka from EKS nodes (plaintext; use 9094 for TLS)"
-    cidr_blocks = [data.aws_vpc.main.cidr_block]
-  }
-
-  ingress {
     from_port   = 9094
     to_port     = 9094
     protocol    = "tcp"
-    description = "Kafka TLS from EKS nodes"
+    description = "Kafka (TLS only) from EKS nodes"
     cidr_blocks = [data.aws_vpc.main.cidr_block]
   }
 
@@ -248,6 +272,10 @@ resource "aws_security_group" "rds" {
 # ─── Secrets Manager References (no values here — set externally) ───
 data "aws_secretsmanager_secret_version" "redis_auth" {
   secret_id = "${var.project_name}/${var.environment}/redis/auth_token"
+}
+
+data "aws_secretsmanager_secret_version" "waiting_room_redis_auth" {
+  secret_id = "${var.project_name}/${var.environment}/redis/waiting_room_auth_token"
 }
 
 data "aws_secretsmanager_secret_version" "db_credentials" {

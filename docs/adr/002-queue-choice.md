@@ -47,7 +47,7 @@ Partition by `user_id`, not `item_id`. Rationale:
 **Positive:**
 - Durable, replayable, fan-out capable
 - Existing ops model; no new vendor
-- Autoscaling signal: Kafka consumer lag is a leading indicator of backpressure (used by KEDA)
+- Autoscaling signal: Kafka consumer lag is a leading indicator of backpressure (used by KEDA to scale the Order Workers and Notification Service, and as a brake on waiting-room admission)
 
 **Negative / Mitigations:**
 - Kafka adds latency between payment confirmation and order DB write (~100ms–1s depending on consumer lag). Mitigation: acceptable; user has already received "confirmed" before the DB write; reconciliation handles failure.

@@ -7,7 +7,7 @@ flowchart TB
     %% ─── Edge Layer ───
     subgraph EDGE["Edge Layer"]
         CDN["CDN / Edge Cache\n(CloudFront / Fastly)\n• Catalog & event pages (60s TTL)\n• Inventory count (10s TTL)\n• Bot protection (Turnstile)"]
-        WR["Virtual Waiting Room\n• Redis Sorted Sets (10M slots, 128 shards)\n• Issues signed entry tokens (JWT)\n• Meters flow to reservation"]
+        WR["Virtual Waiting Room\n• Join: ZADD NX, signed ticket\n• Status polls served from CDN\n• Enter: mints entry token (JWT)\n• Admission = min(capacity, PSP cap)"]
     end
 
     %% ─── API Gateway ───
@@ -15,17 +15,19 @@ flowchart TB
 
     %% ─── Core Services ───
     subgraph SERVICES["Application Services (Stateless, Kubernetes)"]
-        RS["Reservation Service\n• Calls Redis Lua DECR\n• Idempotency key check\n• Calls PSP\n• Publishes to Kafka"]
+        RS["Reservation Service\n• Idempotency claim (SET NX)\n• Atomic hold (Lua)\n• Calls PSP, then Confirm\n• Publishes to Kafka"]
         OW["Order Worker\n(Kafka Consumer)\n• Idempotent insert to Postgres\n• Sends confirmation event"]
         NS["Notification Service\n• Email / SMS via SendGrid"]
+        REAPER["Hold Reaper\n(every 500 ms)\n• Returns expired, unsettled holds"]
         RECON["Reconciliation Job\n(Cron, every 5 min)\n• Redis ↔ Postgres ↔ PSP cross-check\n• Auto-heal & alert on drift"]
     end
 
     %% ─── Data Stores ───
     subgraph STORES["Data Stores"]
-        REDIS["Redis Cluster\n• Inventory counters (DECR Lua)\n• TTL-based holds\n• Waiting room sorted set\n• Idempotency keys\n• Rate limit counters\n• Session tokens"]
+        REDIS["Inventory Redis Cluster\n• Counters + holds (atomic Lua)\n• Hold expiry index\n• Idempotency keys\n• Rate limit counters\n• Session tokens"]
+        WRREDIS["Waiting-Room Redis Cluster\n• 128 sorted sets, 16 primaries\n• ~1.5 GB for 10M users\n• Separate from inventory"]
         PG["PostgreSQL\n(RDS Multi-AZ)\n• Orders (source of truth)\n• Payment records\n• Partitioned by drop_id"]
-        KAFKA["Kafka\n• order.created\n• order.confirmed\n• hold.released\n64 partitions, keyed by user_id"]
+        KAFKA["Kafka\n• order.created\n• order.confirmed\n• hold.released (audit)\n64 partitions, keyed by user_id"]
         CH["ClickHouse\n• Analytics\n• Funnel metrics\n• Error logs"]
     end
 
@@ -50,16 +52,19 @@ flowchart TB
     U1 -->|"All traffic"| CDN
     CDN -->|"Static / cached"| U1
     CDN -->|"Dynamic requests"| WR
-    WR <-->|"Position management"| REDIS
+    WR <-->|"ZADD NX / ZCOUNT"| WRREDIS
     WR -->|"Entry token (JWT)"| GW
     GW -->|"Validated token\n+ rate check"| RS
-    RS <-->|CB1| REDIS
+    RS <-->|"idempotency + hold"| CB1
+    CB1 <--> REDIS
+    REAPER <-->|"sweep expiry index"| REDIS
     RS -->|"PSP charge call\n+ idempotency key"| CB2
     CB2 --> PSP
     PSP -->|"charge_id"| RS
     RS -->|"order.created event"| KAFKA
     KAFKA -->|"consume"| OW
-    OW <-->|CB3| PG
+    OW <-->|"batched insert via PgBouncer"| CB3
+    CB3 <--> PG
     OW -->|"order.confirmed event"| KAFKA
     KAFKA --> NS
     NS -->|"Email / SMS"| U1
@@ -84,8 +89,8 @@ flowchart TB
     classDef users fill:#1a1a2e,color:#e2e8f0,stroke:#4a5568
 
     class CDN,WR edge
-    class RS,OW,NS,RECON service
-    class REDIS,PG,KAFKA,CH store
+    class RS,OW,NS,RECON,REAPER service
+    class REDIS,WRREDIS,PG,KAFKA,CH store
     class PSP ext
     class PROM,OTEL obs
     class CB1,CB2,CB3,DLQ fault

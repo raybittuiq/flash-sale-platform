@@ -23,10 +23,10 @@ All 10M users hit the same entry point: the CDN. No request goes directly to any
 
 **Virtual Waiting Room**
 
-- When a drop opens, users are queued in a Redis Sorted Set (member = user_id/session_id, score = arrival_timestamp_ms + jitter), sharded across 128 sorted sets so the opening burst is spread over many Redis nodes
-- The waiting room service periodically reads the next N members from the sorted set and issues them a **signed entry token** (JWT, 5-minute TTL, bound to user_id + device fingerprint)
-- N is calculated from the current reservation service capacity (derived from Kafka consumer lag and queue depth metrics)
-- Users who don't yet have an entry token see their position in the queue and a live progress indicator
+- When a drop opens, users join a Redis Sorted Set (member = user_id/session_id, score = arrival_timestamp_ms + jitter) with `ZADD NX`, sharded across 128 sorted sets on a dedicated 16-primary waiting-room Redis cluster, and receive a signed ticket carrying their score
+- Position is computed by the client from a public status object (`admitted_up_to_score`, `admit_rate`) cached at the CDN for 2 seconds, so 10M waiting users generate no origin load
+- A dispatcher advances the admitted-score watermark about 10 times per second. A client whose score is under the watermark calls `enter` and gets a **signed entry token** (JWT, 5-minute TTL, bound to user_id + device fingerprint)
+- The admission rate N is the lower of the reservation capacity and the PSP rate cap, and is reduced while Kafka consumer lag or errors are rising
 - This converts an uncontrolled stampede into a metered, ordered flow
 
 ---
@@ -58,7 +58,7 @@ This is the hot path. Its design is optimized for sub-100ms latency per operatio
 **Redis Cluster** — the speed layer. Handles everything that needs to be sub-millisecond:
 - Inventory counters (the authoritative source during a drop)
 - TTL-based reservation holds plus an expiry-index sorted set; a reaper returns unsettled, expired holds to the pool
-- Waiting room sorted sets (10M entries ≈ 640MB RAM in total, sharded across 128 keys)
+- Waiting-room sorted sets live on their own Redis cluster (10M entries ≈ 1.5 GB RAM in total, sharded across 128 keys), so the queue can never slow inventory decrements
 - Idempotency key index
 - Rate limit counters, session tokens
 
@@ -119,11 +119,11 @@ This job is not on the critical path — it's a detective control, not a prevent
 Both Prometheus/Grafana (metrics) and OpenTelemetry/Jaeger (traces) instrument all services. The key signals:
 
 - `reservation_success_rate` — primary SLI
-- `kafka_consumer_lag{topic="order.created"}` — primary autoscale signal
+- `kafka_consumer_lag{topic="order.created"}` — autoscale signal for the Order Workers and a brake on waiting-room admission
 - `waiting_room_queue_depth` — leading indicator of system load
 - `error_budget_burn_rate` — SLO health
 
-Under a spike, the dashboard shows: waiting room queue rising → reservation service scaling out → Kafka lag stabilizing → reservation success rate holding at ≥99%.
+Under a spike, the dashboard shows: waiting room queue rising → request tiers scaling out on in-flight requests and latency → Order Workers scaling on Kafka lag → reservation success rate holding at ≥99%.
 
 ---
 

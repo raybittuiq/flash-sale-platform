@@ -15,8 +15,11 @@ Without traffic shaping at the edge, 10M simultaneous users hit the reservation 
 Implement a **virtual waiting room** backed by a **Redis Sorted Set**:
 - Member: `user_id:session_id` (or a device-fingerprint-based ID for pre-auth users)
 - Score: `arrival_timestamp_ms + random(0, 500)` (adds jitter within the same 500ms arrival window)
-- The room is split into **128 sorted sets** (`wr:{drop_id:n}`, n = hash(session) % 128) on a **dedicated waiting-room Redis Cluster**, separate from the inventory cluster, so write load scales with the number of primaries
-- A **slot dispatcher** runs every 100ms and issues **signed entry tokens** (JWTs) to the next N users in the sorted set, where N = estimated capacity of the reservation service at that moment
+- The room is split into **128 sorted sets** (`wr:{drop_id:n}`, n = hash(session) % 128) on a **dedicated waiting-room Redis Cluster** of 16 primaries, separate from the inventory cluster, so write load scales with the number of primaries
+- **Join**: `ZADD NX` (one place per user/device) and a **signed ticket** carrying the score is returned
+- **Status**: a public `{admitted_up_to_score, admit_rate}` object, cached at the CDN for 2 s, from which each client computes its own position
+- A **slot dispatcher** runs every 100ms and advances `admitted_up_to_score` to admit about N/10 more users, where N = min(reservation-service capacity, PSP rate cap ÷ expected conversion), reduced while Kafka lag or the error rate is rising
+- **Enter**: a client whose score is at or below the watermark calls `enter` and receives a signed entry token. Users are pulled in by their own claim, so the origin only ever sees admitted users
 
 Entry tokens:
 - JWT signed with HMAC-SHA256
@@ -37,10 +40,10 @@ Entry tokens:
 
 ## Rationale for Redis Sorted Set
 
-- `ZADD` is O(log N): 10M members → ~23 operations per insert. One Redis primary handles ~100K ZADD/sec, so a single key would need ~100 seconds for a 10M burst. Sharding across 128 sorted sets on ~32 primaries gives ≈3M ZADD/sec, so the burst enqueues in a few seconds. Throughput is limited by the number of primaries (each runs commands on one thread), not by the number of keys. Users are shown an estimated position immediately while the backend catches up.
-- `ZRANGE` for position lookup is O(log N + M): fast enough for 2-second polling intervals at 10M members.
-- `ZRANGE ... BYSCORE LIMIT 0 N` to retrieve next N users to admit: O(log N + N) per dispatcher tick.
-- Total memory: 10M members × 64 bytes ≈ 640 MB, about 5 MB per shard. Replicated via Redis Cluster for HA.
+- `ZADD` is O(log N): 10M members → ~23 operations per insert. One Redis primary handles ~100K ZADD/sec. The brief's peak is 500K requests/sec in total, so joins arrive at ≤500K/sec and 10M members take at least 20 seconds to accumulate. Sharding across 128 sorted sets on 16 primaries gives ≈1.6M ZADD/sec, about 3x headroom. Throughput is limited by the number of primaries (each runs commands on one thread), not by the number of keys.
+- Position is never looked up per user: the client computes it from its ticket score and the cached status object, so there is no per-poll Redis read.
+- The dispatcher advances the watermark with one `ZCOUNT` per shard per 100 ms tick (≈1.3K ops/sec): cheap at any queue size.
+- Total memory: 10M members × ~150 bytes (member, score, skip-list overhead) ≈ 1.5 GB, about 12 MB per shard. Replicated via Redis Cluster for HA.
 - Each shard uses its own hash tag (`wr:{drop_id:n}`), so the 128 keys land on different slots and primaries. One shared tag would pin everything to one node and bring back the ~100-second bottleneck.
 
 ## Fairness Trade-off
@@ -51,20 +54,21 @@ True global FIFO requires linearizable ordering across all insertions. This requ
 
 ## Position Estimation
 
-Users don't poll Redis directly (would create a read storm at 10M × every-2-seconds = 5M reads/sec). Instead:
-- Position is estimated locally: `position ≈ (arrival_score - current_head_score) / average_processing_rate`
-- A background job publishes the current head score and processing rate to a Redis key every 500ms; clients read this single key to compute their estimated position
-- Actual position is verified when the entry token is issued
+Polling is the real scale risk: 10M users polling every 2 seconds would be 5M requests/sec, ten times the whole 500K/sec peak. So:
+- Position is estimated locally: `position ≈ (ticket_score - admitted_up_to_score) / admit_rate`
+- The dispatcher publishes `{admitted_up_to_score, admit_rate}` every 500ms as one public object served through the CDN with a 2 s TTL, so every poll is a cache hit and the origin sees none of them
+- Polling is adaptive: ~30 s when far back, 2 s near the front, always jittered. At a 20 s average interval 10M users make 500K polls/sec, all served by the CDN
+- Admission is verified server-side when the client calls `enter` with its ticket
 
 ## Consequences
 
 **Positive:**
 - Converts thundering herd into metered flow; reservation service sees controlled throughput
 - Users have a positive experience (waiting room page with live progress) instead of error pages
-- Natural kill switch: stop the slot dispatcher to pause the entire drop without code change
+- Natural kill switch: stop the slot dispatcher (the watermark stops advancing) to pause the entire drop without code change
 - Position fairness aligns with user expectations for limited-inventory drops
 
 **Negative / Mitigations:**
-- 10M sorted set members: 640MB Redis RAM required in total. Mitigation: spread across 128 shards and a dedicated cluster sized before the drop.
+- 10M sorted set members: ~1.5 GB Redis RAM in total. Mitigation: spread across 128 shards and a dedicated 16-primary cluster sized before the drop.
 - Users who close the browser and reopen lose their position. Mitigation: position token stored in localStorage + server-side by user_id; re-join restores position for authenticated users.
 - Bot farms can join the waiting room before drop opens. Mitigation: proof-of-work challenge (Turnstile) required before position is assigned; bot detection at entry token issuance.

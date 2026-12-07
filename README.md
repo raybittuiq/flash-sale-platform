@@ -57,7 +57,7 @@ Additional assumptions made:
 - Each region is independently deployable; failover is active-active for reads, active-passive for writes
 - DNS-level routing via latency-based records (Route 53 / equivalent)
 - Event queue is Kafka (we already run it; avoids build-vs-buy overhead)
-- Redis Cluster for inventory counters and session state
+- Redis Cluster for inventory counters, holds, idempotency keys and rate limits; a separate Redis Cluster for the waiting room
 - PostgreSQL (RDS Multi-AZ) for orders/payment records as source of truth
 - ClickHouse for analytics (already in stack)
 
@@ -69,7 +69,7 @@ Additional assumptions made:
 |---|---|---|
 | Inventory counter store | Redis `DECR` with Lua script | Atomic, sub-millisecond; avoids DB hot row |
 | Queue technology | Kafka | Already operated; supports replay, ordered partitions |
-| Waiting room | Virtual queue backed by sharded Redis sorted sets (score = arrival time + jitter) | O(log N) enqueue; throughput scales with Redis primaries (≈100K ZADD/s each), approximate FIFO, no DB involved |
+| Waiting room | Virtual queue backed by sharded Redis sorted sets (score = arrival time + jitter) | O(log N) enqueue; 16 primaries (≈1.6M ZADD/s) cover the 500K/s peak, approximate FIFO, no DB involved; position polls are CDN-cached |
 | Hold release | Expiry-index sorted set swept by a reaper; `Confirm` / `Pin` after payment | Durable and idempotent; keyspace expiry events are lossy and arrive after the key is gone |
 | Payment idempotency | UUID idempotency key per reservation, stored in Redis + sent to PSP | Prevents double-charge on retry |
 | Consistency model | Strong for inventory decrement; eventual for read counts | Covers the strict guarantees; allows cache reads for browse |

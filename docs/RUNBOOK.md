@@ -8,6 +8,7 @@ This runbook covers the most common failure scenarios during or around a live fl
 
 - [ ] Inventory counter pre-seeded: `redis-cli SET inventory:{drop_id}:{item_id} {count}`
 - [ ] Waiting room service healthy: `kubectl get pods -l app=waiting-room`
+- [ ] Waiting-room Redis cluster at full size (16 primaries) and the `/waiting-room/status` object served from the CDN (cache hit, 2 s TTL)
 - [ ] Reservation service scaled: target pod count confirmed in Kubernetes
 - [ ] CDN cache warm: run `scripts/cache_warmer.sh {drop_id}`
 - [ ] Alert silence window open in Grafana (expected high traffic noise)
