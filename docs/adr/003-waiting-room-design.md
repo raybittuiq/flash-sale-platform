@@ -17,8 +17,8 @@ Implement a **virtual waiting room** backed by a **Redis Sorted Set**:
 - Score: `arrival_timestamp_ms + random(0, 500)` (adds jitter within the same 500ms arrival window)
 - The room is split into **128 sorted sets** (`wr:{drop_id:n}`, n = hash(session) % 128) on a **dedicated waiting-room Redis Cluster** of 16 primaries, separate from the inventory cluster, so write load scales with the number of primaries
 - **Join**: `ZADD NX` (one place per user/device) and a **signed ticket** carrying the score is returned
-- **Status**: a public `{admitted_up_to_score, admit_rate}` object, cached at the CDN for 2 s, from which each client computes its own position
-- A **slot dispatcher** runs every 100ms and advances `admitted_up_to_score` to admit about N/10 more users, where N = min(reservation-service capacity, PSP rate cap ÷ expected conversion), reduced while Kafka lag or the error rate is rising
+- **Status**: a public `{admitted_up_to_score, admit_rate, state}` object (`state` = open, paused or sold_out), cached at the CDN for 2 s, from which each client computes its own position and learns of a sell-out without any per-user work
+- A **slot dispatcher** runs every 100ms and advances `admitted_up_to_score` to admit about N/10 more users, where N = min(reservation-service capacity, PSP rate cap ÷ expected conversion), reduced while Kafka lag or the error rate is rising, and stopped once outstanding entry tokens exceed remaining inventory × 1.5
 - **Enter**: a client whose score is at or below the watermark calls `enter` and receives a signed entry token. Users are pulled in by their own claim, so the origin only ever sees admitted users
 
 Entry tokens:
@@ -41,6 +41,7 @@ Entry tokens:
 ## Rationale for Redis Sorted Set
 
 - `ZADD` is O(log N): 10M members → ~23 operations per insert. One Redis primary handles ~100K ZADD/sec. The brief's peak is 500K requests/sec in total, so joins arrive at ≤500K/sec and 10M members take at least 20 seconds to accumulate. Sharding across 128 sorted sets on 16 primaries gives ≈1.6M ZADD/sec, about 3x headroom. Throughput is limited by the number of primaries (each runs commands on one thread), not by the number of keys.
+- Tickets are signed and carry their score, so the queue survives losing the sorted sets (for example on a region failover): existing tickets stay valid against the watermark and only the dedupe set is rebuilt at `enter`.
 - Position is never looked up per user: the client computes it from its ticket score and the cached status object, so there is no per-poll Redis read.
 - The dispatcher advances the watermark with one `ZCOUNT` per shard per 100 ms tick (≈1.3K ops/sec): cheap at any queue size.
 - Total memory: 10M members × ~150 bytes (member, score, skip-list overhead) ≈ 1.5 GB, about 12 MB per shard. Replicated via Redis Cluster for HA.

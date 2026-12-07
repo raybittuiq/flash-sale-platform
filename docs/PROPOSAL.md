@@ -101,8 +101,8 @@ All static assets, catalog pages, and event detail pages are cached at the CDN. 
 The waiting room is the first line of defense against the thundering herd. When a drop goes live:
 
 1. **Join** — after the bot challenge, `POST /waiting-room/join` does `ZADD NX` into one of 128 sorted sets (score = `arrival_ms + random(0, 500)`; `NX` gives one place per user/device) and returns a **signed ticket** containing that score. This is the only per-user write at arrival.
-2. **Status (CDN-cached)** — `GET /waiting-room/status` returns one small public object, `{admitted_up_to_score, admit_rate}`, identical for every user and cached at the CDN for 2 seconds. The client computes its own position from its ticket score, so 10M waiting users cost the origin nothing. Polling is adaptive: every ~30 s when far back, every 2 s near the front, always with jitter (10M users at a 20 s average interval is 500K requests/sec, all CDN hits).
-3. **Admission** — a **slot dispatcher** runs every 100 ms and advances `admitted_up_to_score` just far enough to admit `N/10` more users (it counts them with one `ZCOUNT` per shard per tick, ~1.3K ops/sec). `N = min(reservation-service capacity, PSP rate cap ÷ expected conversion rate)`, and it is cut back while Kafka consumer lag or the error rate is rising.
+2. **Status (CDN-cached)** — `GET /waiting-room/status` returns one small public object, `{admitted_up_to_score, admit_rate, state}` (`state` is `open`, `paused` or `sold_out`), identical for every user and cached at the CDN for 2 seconds. The client computes its own position from its ticket score, so 10M waiting users cost the origin nothing. Polling is adaptive: every ~30 s when far back, every 2 s near the front, always with jitter (10M users at a 20 s average interval is 500K requests/sec, all CDN hits).
+3. **Admission** — a **slot dispatcher** runs every 100 ms and advances `admitted_up_to_score` just far enough to admit `N/10` more users (it counts them with one `ZCOUNT` per shard per tick, ~1.3K ops/sec). `N = min(reservation-service capacity, PSP rate cap ÷ expected conversion rate)`, and it is cut back while Kafka consumer lag or the error rate is rising. Admission is also bounded by inventory: it pauses once the entry tokens outstanding exceed remaining units × 1.5 (some admitted users abandon), so we never admit far more people than there are units. When the counter is 0 and no live hold can still return a unit, `state` flips to `sold_out` and all 10M waiting clients show "sold out" from the CDN cache instead of waiting or calling `enter`.
 4. **Claim** — when a client sees its score at or below the watermark, it calls `POST /waiting-room/enter` with its ticket. The service checks the signature and watermark and mints an **entry token** (signed JWT, 5-minute TTL, bound to user + device, one per ticket via `SET NX`). Only admitted users ever reach this endpoint, about N per second.
 5. Only users holding a valid entry token can hit `/reserve`. The API gateway validates the token at the edge — no origin request for invalid or expired tokens.
 
@@ -115,6 +115,7 @@ Redis sorted set sizing: 10M members × ~150 bytes each (member, score and skip-
 Layered rate limiting:
 - Per-IP: 100 req/min to `/reserve` at the API gateway (Nginx + Lua or Kong rate limit plugin)
 - Per-user (authenticated): 3 reservation attempts per drop (enforced in Redis counter with drop-scoped key)
+- Join, status and enter traffic (up to ~500K rps during the join burst) is rate-limited at the edge by the CDN/WAF, not by Redis counters: a Redis `INCR` per request at that rate would cost more than the joins themselves. Redis-backed per-user and per-IP counters apply only to `/reserve` (~10K rps).
 - Global limit on payment calls: capped at ~90% of the PSP's rate limit (≈4,500 of an assumed 5,000 charges/sec) so the PSP is never the first thing to fail. Holds are bounded by inventory (50K units), so even at 4,500 charges/sec the whole inventory can be paid within ~11 seconds — far inside the 10-minute hold.
 
 **Bot Protection**
@@ -465,6 +466,8 @@ For the inventory decrement (the write that matters most), we use a **single wri
 - If the write region is unreachable: waiting room stops issuing entry tokens; existing token holders get a "high demand, please wait" message; automated failover promotes another region as write primary (using a distributed lock in a geo-replicated Redis or a small ZooKeeper cluster)
 - Target RTO: 5 minutes (automated) for region failure
 - Target RPO: 30 seconds (Postgres streaming replication lag to standby)
+- The waiting room follows the same single-write-region rule: its Redis cluster lives in the drop's write region, other regions forward join/enter calls (≈80–130 ms, outside the 500 ms hold-step target), and status polls come from the global CDN.
+- Tickets are signed and carry their own score, so after a region failover the new waiting-room cluster can honor every existing ticket without having the old sorted sets and the queue order is preserved. Only the one-ticket-per-user dedupe set is lost, and the `SET NX` per ticket at `enter` rebuilds it.
 
 **Data Replication:**
 - PostgreSQL: streaming replication to standby in another AZ (synchronous for the last WAL record before commit — RPO approaches 0 within a region); async replication to cross-region read replica
@@ -474,7 +477,7 @@ For the inventory decrement (the write that matters most), we use a **single wri
 **99.95% Availability:**
 - Each region is independently deployable; Multi-AZ within a region for all stateful services
 - Deployments use rolling updates with pod disruption budgets (never take down more than 10% of pods at once)
-- Dependency outages: waiting room remains up even if Redis is degraded (falls back to in-memory position tracking with reduced capacity); catalog reads served from CDN even if origin is down
+- Dependency outages: if the waiting-room Redis cluster is degraded, joins fall back to stateless signed tickets (no `ZADD`; duplicate tickets are caught at `enter`) so the queue keeps accepting users at reduced fidelity; catalog reads are served from the CDN even if the origin is down
 
 ### 3.9 Capacity Check: Does the Design Fit the Numbers?
 
@@ -485,6 +488,7 @@ Each constraint from the brief, the load it creates, where that load lands and t
 | 500K req/sec peak, 50:1 read:write | ≈490K reads, ≈10K writes/sec. About 95% of reads are CDN hits, leaving ≈25K read rps at origin; during the join burst the origin sees up to ~500K rps of joins | CDN; Waiting Room pods (20–300 × ~2K rps = up to 600K rps); API pods (50–500 × ~500 rps = 25K–250K rps) | ≥1.2x on joins, ≥2x on steady traffic |
 | 10M users in the waiting room | Joins at ≤500K/sec, so the room fills in ≥20 s; ≈1.5 GB RAM | `ZADD NX` on 16 primaries (≈100K/s each = 1.6M/s); 128 logical shards | 3x on write rate, memory is trivial |
 | 10M users polling for position | 10M ÷ 20 s average interval = 500K polls/sec of one shared object | CDN cache (2 s TTL), zero origin load | Bounded by CDN capacity, not by us |
+| Sell-out (≈10M users still waiting) | `state: sold_out` in the cached status object; no per-user work | CDN cache | No origin or Redis cost |
 | Admission to checkout | N ≈ 4,500/sec entry tokens (PSP cap), plus ~1.3K Redis ops/sec for the dispatcher | Waiting-room cluster, `enter` endpoint | Trivial |
 | 10K reservations/sec | ≈4 Redis ops each (idempotency claim, Lua hold, attempts counter, settle) = ≈40K ops/sec on the inventory slot | Inventory Redis primary (~100K simple ops/sec) | ≈2.5x; after sell-out the gateway flag stops traffic before it reaches Redis |
 | 50K inventory units | At most 50K live holds, 50K expiry-index entries | Inventory Redis | Trivial |
