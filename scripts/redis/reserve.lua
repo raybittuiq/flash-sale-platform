@@ -6,8 +6,9 @@
 -- KEYS[4] drop:{drop_id}:floor            optional safety-stock floor (kill switch); absent = 0
 -- KEYS[5] void:{drop_id}:reservation_id   tombstone written when a charge was voided
 -- KEYS[6] active:{drop_id}:user_id        the user's current reservation (one unit per user per drop)
+-- KEYS[7] drop:{drop_id}:status           "paused" blocks new holds (kill switch, failover re-seed)
 -- ARGV[1] hold seconds (600)   ARGV[2] user_id   ARGV[3] reservation_id
--- Returns {1,"OK"} | {1,"ALREADY_HELD"} | {0,"VOIDED"} | {0,"LIMIT",active_reservation_id} | {0,"SOLD_OUT"}
+-- Returns {1,"OK"} | {1,"ALREADY_HELD"} | {0,"VOIDED"} | {0,"LIMIT",active_reservation_id} | {0,"PAUSED"} | {0,"SOLD_OUT"}
 if redis.call('EXISTS', KEYS[5]) == 1 then
     return {0, "VOIDED"}
 end
@@ -19,6 +20,10 @@ end
 local active = redis.call('GET', KEYS[6])
 if active and active ~= ARGV[3] then
     return {0, "LIMIT", active}
+end
+
+if redis.call('GET', KEYS[7]) == 'paused' then
+    return {0, "PAUSED"}
 end
 
 local count = tonumber(redis.call('GET', KEYS[1]))

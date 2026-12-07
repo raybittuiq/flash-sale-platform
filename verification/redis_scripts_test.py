@@ -19,7 +19,7 @@ def load(name):
         return f.read()
 
 
-SCRIPTS = {n: load(n + ".lua") for n in ("reserve", "pin", "confirm", "release", "set_psp_id")}
+SCRIPTS = {n: load(n + ".lua") for n in ("reserve", "pin", "confirm", "release", "set_psp_id", "void")}
 
 
 class Redis:
@@ -61,7 +61,7 @@ class Redis:
 
 def k(kind, ident=None, tag=DROP):
     base = {"counter": f"inventory:{{{tag}}}:{ITEM}", "idx": f"holds:{{{tag}}}:{ITEM}", "pinned": f"pinned:{{{tag}}}:{ITEM}",
-            "floor": f"drop:{{{tag}}}:floor"}
+            "floor": f"drop:{{{tag}}}:floor", "status": f"drop:{{{tag}}}:status"}
     if kind in base:
         return base[kind]
     return {"hold": f"hold:{{{tag}}}:{ident}", "void": f"void:{{{tag}}}:{ident}", "active": f"active:{{{tag}}}:{ident}"}[kind]
@@ -74,13 +74,16 @@ class Svc:
         self.r = r
 
     def reserve(self, rid, user, hold=600):
-        return self.r.eval("reserve", [k("counter"), k("hold", rid), k("idx"), k("floor"), k("void", rid), k("active", user)], [hold, user, rid])
+        return self.r.eval("reserve", [k("counter"), k("hold", rid), k("idx"), k("floor"), k("void", rid), k("active", user), k("status")], [hold, user, rid])
 
     def pin(self, rid, user):
         return self.r.eval("pin", [k("hold", rid), k("idx"), k("pinned"), k("void", rid)], [rid, user, 86400])
 
     def confirm(self, rid, user):
         return self.r.eval("confirm", [k("hold", rid), k("pinned"), k("void", rid)], [rid, user, 86400])
+
+    def void(self, rid, user):
+        return self.r.eval("void", [k("void", rid), k("active", user), k("hold", rid)], [rid, 86400])
 
     def release(self, rid, user):
         return self.r.eval("release", [k("hold", rid), k("counter"), k("idx"), k("pinned"), k("active", user)], [rid, user])
@@ -172,6 +175,25 @@ def run_suite(label, port):
     check(p("tombstone blocks pin"), svc.pin("r10", "u4") == [0, "VOIDED"])
     svc.release("r10", "u4")
 
+    # pause is enforced by the reserve script itself
+    r.cmd("FLUSHALL"); r.cmd("SET", k("counter"), 3)
+    svc.reserve("p1", "pu1")
+    r.cmd("SET", k("status"), "paused")
+    check(p("paused blocks a new hold"), svc.reserve("p2", "pu2") == [0, "PAUSED"] and svc.counter() == 2)
+    check(p("paused still lets an existing reservation retry"), svc.reserve("p1", "pu1") == [1, "ALREADY_HELD"])
+    check(p("paused does not block pin and confirm for in-flight payments"), svc.pin("p1", "pu1") == [1, "PINNED"] and svc.confirm("p1", "pu1") == [1, "CONFIRMED"])
+    r.cmd("DEL", k("status"))
+    check(p("resuming allows new holds"), svc.reserve("p2", "pu2") == [1, "OK"])
+
+    # void.lua: tombstone + active marker + hold state in one step
+    check(p("void returns 1"), svc.void("p1", "pu1") == 1)
+    check(p("void writes the tombstone"), r.cmd("EXISTS", k("void", "p1")) == 1)
+    check(p("void clears the user's active marker"), r.cmd("GET", k("active", "pu1")) is None)
+    check(p("void marks the hold voided"), r.cmd("HGET", k("hold", "p1"), "state") == "voided")
+    check(p("after a void the same reservation is refused (VOIDED)"), svc.reserve("p1", "pu1") == [0, "VOIDED"])
+    check(p("after a void the user can reserve under a new key"), svc.reserve("p7", "pu1") == [1, "OK"])
+    check(p("void does not clear a marker that points at a different reservation"), (svc.void("p1", "pu1"), r.cmd("GET", k("active", "pu1")))[1] == "p7")
+
     # floor and sold out
     r.cmd("FLUSHALL"); r.cmd("SET", k("counter"), 2); r.cmd("SET", k("floor"), 1)
     check(p("floor holds back safety stock"), svc.reserve("f1", "x1") == [1, "OK"] and svc.reserve("f2", "x2") == [0, "SOLD_OUT"] and svc.counter() == 1)
@@ -232,7 +254,7 @@ def run_cluster_checks(port):
     check("[cluster] all six reserve keys share a slot (no CROSSSLOT)", svc.reserve("c1", "cu1") == [1, "OK"])
     check("[cluster] pin / confirm / release declared keys share a slot", svc.pin("c1", "cu1") == [1, "PINNED"] and svc.confirm("c1", "cu1") == [1, "CONFIRMED"])
     try:
-        r.eval("reserve", [k("counter"), k("hold", "z1", tag="other"), k("idx"), k("floor"), k("void", "z1"), k("active", "zu")], [600, "zu", "z1"])
+        r.eval("reserve", [k("counter"), k("hold", "z1", tag="other"), k("idx"), k("floor"), k("void", "z1"), k("active", "zu"), k("status")], [600, "zu", "z1"])
         check("[cluster] keys with different hash tags are rejected (the tag is required)", False, "no error raised")
     except RuntimeError as e:
         check("[cluster] keys with different hash tags are rejected (the tag is required)", "CROSSSLOT" in str(e) or "same slot" in str(e).lower(), str(e)[:80])

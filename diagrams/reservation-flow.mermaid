@@ -53,6 +53,7 @@ stateDiagram-v2
         if tombstone → VOIDED
         if hold or index entry exists → ALREADY_HELD (retry)
         if user has another active reservation → LIMIT
+        if drop status is paused → PAUSED
         GET counter → if > 0 → DECR
         HSET hold:{drop}:reservation_id user, state=held
         ZADD holds:{drop}:item expiry (reservation_id|user_id)

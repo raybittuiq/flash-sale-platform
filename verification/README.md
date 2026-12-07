@@ -24,18 +24,22 @@ Flags (each switches one design decision on, so its necessity can be tested):
 | `keeptomb` | the re-seed recreates tombstones for voided charges (adopted) |
 | `idxcheck` | the reserve script treats a missing hold key whose index entry still exists as already held (adopted) |
 | `quiet` | timing rules: reconciliation waits out the grace period, and the idempotency claim outlives an attempt (adopted) |
+| `epoch` | the failover re-seed moves to a new key epoch, so old keys are unreachable (adopted) |
 | `nativettl` | adversarial environment: a hold key can expire natively before the reaper runs |
+| `replica_keeps` | adversarial environment: replication is asynchronous, so the promoted replica still has the unpaid holds and index entries |
 | `replay_stale` | adversarial environment: the PSP replays the original success for a refunded charge's idempotency key |
 
 `ATT_LIMITS=2,1` gives user 0 two attempts and user 1 one, which keeps the interleavings that matter and shrinks the state space. The 1-unit/2-user runs take seconds to minutes.
 
-Adopted design: `pinfirst,markers,recon_first,voidmark,keeptomb,idxcheck,quiet`, checked with both adversarial environment flags on.
+Adopted design: `pinfirst,markers,recon_first,voidmark,keeptomb,idxcheck,quiet,epoch`, checked with the adversarial environment flags (`nativettl`, `replay_stale`, `replica_keeps`) on.
 
 | Design | Result |
 |---|---|
 | As first documented (no flags) | Violations: failover loses a paid user's unit, oversell after a stale `Confirm`, negative counter, and a user who paid, crashed and was refunded |
 | Adopted design, 1 unit / 2 users / 2 attempts, and 2 units / 3 users / 1 attempt | No violations |
 | Adopted design, 2 units / 2 users / 2 attempts | No violations |
+| `replica_keeps` without `epoch` (2 units) | The surviving hold is still reachable after the re-seed, the reaper later returns its unit, and the counter ends above the truth (counter 2 + 1 held ≠ 2 units): oversell |
+| `replica_keeps` with `epoch` | No violations |
 | Without `idxcheck` (2 units, `nativettl`) | A unit leaks: the hold key expires natively, the retry decrements again, and the reaper can never return the first |
 | Without `keeptomb` (`replay_stale`) | A refunded charge is re-confirmed after a failover (sold unit, refunded payment) |
 | Without `pinfirst` | A user who paid and then crashed is refunded because the reaper returned and resold the unit |
@@ -44,7 +48,7 @@ Adopted design: `pinfirst,markers,recon_first,voidmark,keeptomb,idxcheck,quiet`,
 
 The terminal check also fails any user who observed a successful payment but ended refunded without a unit.
 
-Not modeled here, and so supported only by reasoning: the per-user unit cap (`active` marker) and a user retrying with a new idempotency key after a release or void (the model has one reservation identity per user, which makes its tombstone stricter than the design); the hold-hash schema and the pinned index; the 120 s key-TTL margin; PSP outage pin storms; multiple drops; and Redis-side script atomicity (assumed). Reconciliation is given exact knowledge of whether a charge exists. The design justifies that by recovering a lost PSP ID with the same idempotent create-and-confirm call and cancelling any payment that has not succeeded, but that recovery step is not itself modeled. Failover happens once, at quiescence.
+Not modeled here, and so supported only by reasoning (the failover also keeps the waiting-room watermark across a failover, an assumption justified by restoring it monotonically from the CDN status object): the per-user unit cap (`active` marker) and a user retrying with a new idempotency key after a release or void (the model has one reservation identity per user, which makes its tombstone stricter than the design); the hold-hash schema and the pinned index; the 120 s key-TTL margin; PSP outage pin storms; multiple drops; and Redis-side script atomicity (assumed). Reconciliation is given exact knowledge of whether a charge exists. The design justifies that by recovering a lost PSP ID with the same idempotent create-and-confirm call and cancelling any payment that has not succeeded, but that recovery step is not itself modeled. Failover happens once, at quiescence.
 
 ## Order pipeline model
 
@@ -99,7 +103,7 @@ python3 verification/unit_cap_model.py <units> <users> <flags>      # flags: mem
 
 ## Lua scripts against real Redis
 
-`redis_scripts_test.py` starts throwaway `redis-server` processes on private ports (it never touches another Redis), runs the scripts in `scripts/redis/` in standalone and single-node cluster mode, and checks each documented behaviour: reserve, retry, `LIMIT`, `VOIDED`, floor and sold-out, pin, confirm, release and reaper idempotency, a reaper sweep when the hold key has already expired, hash-tag slot sharing (and the `CROSSSLOT` error when keys do not share a tag), and a 3,000-operation randomized check that conservation and one-unit-per-user hold. Each of five deliberate breaks of the scripts (ignoring an index entry whose hold key expired, not clearing the active marker, ignoring the tombstone, releasing without the index check, pin not leaving the expiry index) is caught by the suite.
+`redis_scripts_test.py` starts throwaway `redis-server` processes on private ports (it never touches another Redis), runs the scripts in `scripts/redis/` in standalone and single-node cluster mode, and checks each documented behaviour (97 checks): reserve, retry, `LIMIT`, `VOIDED`, `PAUSED`, floor and sold-out, pin, confirm, `void.lua`, release and reaper idempotency, a reaper sweep when the hold key has already expired, hash-tag slot sharing (and the `CROSSSLOT` error when keys do not share a tag), and a 3,000-operation randomized check that conservation and one-unit-per-user hold. Each of eight deliberate breaks of the scripts (ignoring an index entry whose hold key expired, not clearing the active marker, ignoring the tombstone, releasing without the index check, pin not leaving the expiry index, ignoring the paused status, `void.lua` not clearing the marker, and clearing it unconditionally) is caught by the suite.
 
 ```
 python3 verification/redis_scripts_test.py

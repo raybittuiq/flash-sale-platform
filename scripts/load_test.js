@@ -9,7 +9,8 @@
  *             so purchases start at ~1% of the request rate
  *
  * One k6 instance sustains roughly 5-10K req/sec, so the 500K req/sec peak runs distributed
- * (about 100 instances, e.g. the k6 operator), each started with the same settings.
+ * (about 100 instances, e.g. the k6 operator), each started with the same settings except a distinct
+ * INSTANCE_ID.
  *
  * Latency targets are separate: the hold step (/reserve) p99 < 500 ms, payment confirmation
  * (/checkout) p99 < 3 s (dominated by the PSP).
@@ -27,7 +28,7 @@
  *
  * Notes:
  *   - Run against staging with PSP test-mode tokens only.
- *   - At the design rate (~10K purchases/sec) the 50K units sell out in seconds and nearly all
+ *   - At the design rate (~5K purchases/sec, ~10K write requests/sec) the 50K units sell out in seconds and nearly all
  *     purchases then get 410; that is the expected shape of a drop. For the waiting-room flow,
  *     point BASE_URL at an environment where the waiting room is enabled and supply ENTRY_TOKEN.
  */
@@ -64,32 +65,35 @@ const WRITES_PER_PURCHASE = 2;
 function rates(totalRps) {
   const writesPerSec = totalRps / (READ_WRITE_RATIO + 1);
   return {
-    purchase: Math.max(1, Math.round(writesPerSec / WRITES_PER_PURCHASE)),
-    browse: Math.max(1, Math.round(totalRps - writesPerSec)),
+    purchase: writesPerSec / WRITES_PER_PURCHASE, // purchases per second, can be well below 1 per instance
+    browse: totalRps - writesPerSec,
   };
 }
 
-function ramping(exec, rate, stages, vusPerRate) {
+// Rates are expressed per `unitSeconds` so a fractional purchases-per-second rate (for example the soak
+// profile split over 100 instances) keeps its exact value instead of rounding up to 1 per second.
+function ramping(exec, perSec, stages, vusPerRate, unitSeconds) {
+  const rate = perSec * unitSeconds;
   return {
     executor: "ramping-arrival-rate",
     exec,
     startRate: Math.max(1, Math.round(rate / 50)),
-    timeUnit: "1s",
-    preAllocatedVUs: Math.max(10, Math.round(rate * vusPerRate * 0.3)),
-    maxVUs: Math.max(50, Math.round(rate * vusPerRate)),
-    stages: stages.map((s) => ({ duration: s.duration, target: Math.round(rate * s.factor) })),
+    timeUnit: `${unitSeconds}s`,
+    preAllocatedVUs: Math.max(10, Math.round(perSec * vusPerRate * 0.3)),
+    maxVUs: Math.max(50, Math.round(perSec * vusPerRate)),
+    stages: stages.map((st) => ({ duration: st.duration, target: Math.round(rate * st.factor) })),
   };
 }
 
-function constant(exec, rate, duration, vusPerRate) {
+function constant(exec, perSec, duration, vusPerRate, unitSeconds) {
   return {
     executor: "constant-arrival-rate",
     exec,
-    rate: Math.max(1, Math.round(rate)),
-    timeUnit: "1s",
+    rate: Math.max(1, Math.round(perSec * unitSeconds)),
+    timeUnit: `${unitSeconds}s`,
     duration,
-    preAllocatedVUs: Math.max(10, Math.round(rate * vusPerRate * 0.3)),
-    maxVUs: Math.max(50, Math.round(rate * vusPerRate)),
+    preAllocatedVUs: Math.max(10, Math.round(perSec * vusPerRate * 0.3)),
+    maxVUs: Math.max(50, Math.round(perSec * vusPerRate)),
   };
 }
 
@@ -97,8 +101,8 @@ function profile(totalRps, mk, thresholds) {
   const r = rates(totalRps);
   return {
     scenarios: {
-      browse: mk("browse", r.browse, 2),
-      purchase: mk("purchase", r.purchase, 8),
+      browse: mk("browse", r.browse, 2, 1),
+      purchase: mk("purchase", r.purchase, 8, 10),
     },
     thresholds,
   };
@@ -119,18 +123,18 @@ const STRESS_STAGES = [
 ];
 
 const PROFILES = {
-  spike: profile(TARGET_RPS, (e, r, v) => ramping(e, r, SPIKE_STAGES, v), {
+  spike: profile(TARGET_RPS, (e, r, v, u) => ramping(e, r, SPIKE_STAGES, v, u), {
     "reservation_latency_ms{type:reservation}": ["p(99)<500"],
     "checkout_latency_ms{type:checkout}": ["p(99)<3000"],
     reservation_success_rate: ["rate>0.99"],
     server_error_rate: ["rate<0.001"],
   }),
-  soak: profile(2000 / INSTANCES, (e, r, v) => constant(e, r, "4h", v), {
+  soak: profile(2000 / INSTANCES, (e, r, v, u) => constant(e, r, "4h", v, u), {
     "reservation_latency_ms{type:reservation}": ["p(99)<300"],
     reservation_success_rate: ["rate>0.995"],
     server_error_rate: ["rate<0.0001"],
   }),
-  stress: profile(TARGET_RPS, (e, r, v) => ramping(e, r, STRESS_STAGES, v), {
+  stress: profile(TARGET_RPS, (e, r, v, u) => ramping(e, r, STRESS_STAGES, v, u), {
     // At stress levels we look for failure modes, not p99. Shedding (503 + Retry-After) and 429 are
     // graceful; only hard errors count against the budget.
     server_error_rate: ["rate<0.05"],
@@ -139,8 +143,11 @@ const PROFILES = {
 
 export const options = PROFILES[PROFILE];
 
-function authHeaders(idempotencyKey) {
+function authHeaders(idempotencyKey, userId) {
   const h = { "Content-Type": "application/json", "X-Idempotency-Key": idempotencyKey };
+  // The service derives the user from the authenticated session. In a test environment with the waiting
+  // room bypassed it honours X-Test-User instead; never enable that header in production.
+  if (userId) h["X-Test-User"] = userId;
   if (ENTRY_TOKEN) h["Authorization"] = `Bearer ${ENTRY_TOKEN}`;
   return h;
 }
@@ -168,11 +175,14 @@ export function purchase() {
 
   const reserveRes = http.post(
     `${BASE_URL}/reserve`,
-    JSON.stringify({ user_id: userId, drop_id: DROP_ID, item_id: ITEM_ID, idempotency_key: idempotencyKey }),
-    { headers: authHeaders(idempotencyKey), timeout: "5s", tags: { type: "reservation" } }
+    JSON.stringify({ drop_id: DROP_ID, item_id: ITEM_ID, idempotency_key: idempotencyKey }),
+    { headers: authHeaders(idempotencyKey, userId), timeout: "5s", tags: { type: "reservation" } }
   );
   totalPurchases.add(1);
-  reservationLatency.add(reserveRes.timings.duration, { type: "reservation" });
+  // Record latency only for real holds: after sell-out the fast 410s would otherwise dominate the p99.
+  if (reserveRes.status === 201 || reserveRes.status === 202) {
+    reservationLatency.add(reserveRes.timings.duration, { type: "reservation" });
+  }
 
   const held = reserveRes.status === 201;
   const soldOut = reserveRes.status === 410;
@@ -206,7 +216,7 @@ export function purchase() {
         amount_cents: 7500,
         currency: "USD",
       }),
-      { headers: authHeaders(idempotencyKey), timeout: "10s", tags: { type: "checkout" } }
+      { headers: authHeaders(idempotencyKey, userId), timeout: "10s", tags: { type: "checkout" } }
     );
     checkoutLatency.add(checkoutRes.timings.duration, { type: "checkout" });
     const c = classify(checkoutRes);

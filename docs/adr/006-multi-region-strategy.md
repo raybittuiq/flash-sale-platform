@@ -33,7 +33,7 @@ Read traffic is served from the nearest region:
 1. Alert fires; on-call engineer notified
 2. Waiting room stops issuing new entry tokens (no new reservations enter pipeline)
 3. Automated failover: distributed lock in a geo-replicated Redis (or Consul) elects the next write region
-4. Wait for in-flight payments to drain (longer than the 5 s PSP timeout). Reconciliation is run to completion (pinned holds resolved, orphan charges voided). The new write region's Redis inventory counter is then seeded from `initial_inventory − (non-voided PSP charges)`, and a `confirmed` hold marker is recreated for each of those reservations so a paid user's retry still finds its unit. Unpaid holds in the old region are not carried over; a late successful charge for one of them is voided because the hold no longer exists
+4. Wait for in-flight payments to drain (longer than the 5 s PSP timeout). Reconciliation is run to completion (pinned holds resolved, orphan charges voided). The new write region's Redis inventory counter is then seeded, under a new key epoch (so any old holds, indexes and markers that survive on a promoted replica become unreachable instead of being scanned), from `initial_inventory − (non-voided PSP charges)`; a `confirmed` hold marker, the `active` marker and any void tombstones are recreated for those reservations so a paid user's retry still finds its unit and cannot buy a second. Unpaid holds in the old region are not carried over; a late successful charge for one of them is voided because the hold no longer exists
 5. DNS failover: Route 53 / latency routing updated to point reservation path at new write region (TTL: 30s)
 6. Waiting room resumes issuing tokens after health checks pass on new write region
 7. Target RTO: 5 minutes

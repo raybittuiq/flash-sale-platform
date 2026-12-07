@@ -152,7 +152,12 @@ def successors(state):
         new_users = []
         for u in us:
             hold = C if (u[4] == "Ch" and "markers" in FLAGS) else N
-            new_users.append(with_(u, hold=hold, idx=0, expired=0, key=None, vm=("keeptomb" in FLAGS and u[4] == "V")))
+            nu = with_(u, hold=hold, idx=0, expired=0, key=None, vm=("keeptomb" in FLAGS and u[4] == "V"))
+            # adversarial environment: replication is asynchronous, so the promoted replica still has the
+            # unpaid holds and index entries; unless the re-seed moves to a new key epoch they stay reachable
+            if "replica_keeps" in FLAGS and "epoch" not in FLAGS and u[0] in (H, G) and u[4] != "Ch":
+                nu = with_(nu, hold=u[0], idx=u[1], expired=u[2])
+            new_users.append(nu)
         out.append(("FAILOVER+RESEED", (newc, tuple(new_users), True)))
     return out
 

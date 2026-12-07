@@ -6,7 +6,8 @@
  * No secrets should be hardcoded here — use AWS Secrets Manager or Vault.
  *
  * Defined below:
- *   - ElastiCache Redis, inventory cluster (counters, holds, idempotency keys, rate limits)
+ *   - ElastiCache Redis, inventory cluster (counters, holds, idempotency keys); /reserve rate-limit
+ *     counters and sessions live in separate stores so they never touch the inventory primary
  *   - ElastiCache Redis, separate waiting-room cluster (24 primaries; keeps the queue
  *     from ever slowing inventory decrements)
  *   - MSK (Managed Kafka) cluster (order.created topic)
@@ -16,6 +17,8 @@
  *   - EKS node groups (reservation service, order worker, waiting room service)
  *   - CloudFront, the API gateway entry point and Route 53 latency routing
  *   - Cross-region replication (ElastiCache Global Datastore, MSK MirrorMaker, RDS cross-region replica)
+ *   - Kafka topics: order.created (64 partitions, RF 3) is created by a bootstrap job, because auto-create is off
+ *     and the AWS provider does not manage topics
  *
  * The Redis auth tokens and database credentials are read from Secrets Manager, which
  * places them in Terraform state: keep the state backend encrypted and access-controlled.
@@ -101,7 +104,7 @@ resource "aws_elasticache_parameter_group" "cluster_noeviction" {
 
 resource "aws_elasticache_replication_group" "inventory" {
   replication_group_id = "${var.project_name}-${var.environment}-inventory"
-  description          = "Inventory counters, holds, idempotency keys, rate limits"
+  description          = "Inventory counters, holds, idempotency keys"
   engine_version       = "7.1"
   parameter_group_name = aws_elasticache_parameter_group.cluster_noeviction.name
 
@@ -122,7 +125,7 @@ resource "aws_elasticache_replication_group" "inventory" {
   subnet_group_name  = aws_elasticache_subnet_group.main.name
   security_group_ids = [aws_security_group.redis.id]
 
-  # Cluster mode: idempotency keys and rate-limit counters spread across shards; the
+  # Cluster mode: idempotency keys spread across shards; the
   # counter, holds and expiry index of one drop share a {drop_id} hash tag and so live on one.
   num_node_groups         = 6 # 6 shards; each shard primary + replica
   replicas_per_node_group = 1
@@ -132,7 +135,8 @@ resource "aws_elasticache_replication_group" "inventory" {
 
 # Waiting room: write-throughput bound (ZADD NX), so it scales by primary count.
 # The join script runs four commands, so a primary sustains ~60K joins/s: 24 primaries = ~1.4M/s,
-# ~1M/s after uneven hashing of 128 keys, against the 500K/s peak join rate. ~1.5 GB of data in total.
+# ~0.8M/s after uneven hashing of 128 keys (the busiest primary carries up to ~2x the mean), against
+# the 500K/s peak join rate. ~1.5 GB of data in total.
 resource "aws_elasticache_replication_group" "waiting_room" {
   replication_group_id = "${var.project_name}-${var.environment}-waiting-room"
   description          = "Waiting room sorted sets (128 logical shards)"
@@ -193,6 +197,14 @@ resource "aws_msk_cluster" "orders" {
     security_groups = [aws_security_group.kafka.id]
   }
 
+  # Producers and consumers authenticate with IAM roles (SASL/IAM, port 9098) over TLS; there is no
+  # unauthenticated access, so a stray host in the app security group cannot produce to order.created.
+  client_authentication {
+    sasl {
+      iam = true
+    }
+  }
+
   configuration_info {
     arn      = aws_msk_configuration.orders.arn
     revision = aws_msk_configuration.orders.latest_revision
@@ -218,7 +230,11 @@ resource "aws_db_instance" "orders" {
   allocated_storage     = 500  # GB
   max_allocated_storage = 1000 # GB; enables storage autoscaling
   deletion_protection   = true
-  storage_encrypted     = true
+
+  # With deletion protection a destroy must be intentional; when it happens a final snapshot is taken.
+  skip_final_snapshot       = false
+  final_snapshot_identifier = "${var.project_name}-${var.environment}-orders-final"
+  storage_encrypted         = true
 
   multi_az                = true
   backup_retention_period = 7
@@ -291,10 +307,10 @@ resource "aws_security_group" "kafka" {
   vpc_id = data.aws_vpc.main.id
 
   ingress {
-    from_port       = 9094
-    to_port         = 9094
+    from_port       = 9098
+    to_port         = 9098
     protocol        = "tcp"
-    description     = "Kafka (TLS only) from EKS nodes"
+    description     = "Kafka (TLS, IAM-authenticated) from EKS nodes"
     security_groups = [var.app_security_group_id]
   }
 

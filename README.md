@@ -50,7 +50,7 @@ Scale assumptions:
 Additional assumptions made:
 - Reservation hold TTL: **10 minutes** — long enough for payment, short enough to recycle inventory
 - Max reservation attempts per user per drop: **3** (abuse prevention)
-- PSP rate limit assumed: ~5,000 charge requests/sec globally
+- PSP rate limit assumed: ~5,000 API requests/sec globally; a charge costs two (create, confirm), so charges are capped at ~2,250/sec and ~10% of the limit is left for retrieves, cancels and refunds
 - 500K req/sec peak at a 50:1 read:write ratio is roughly 490K reads and 10K reservation/payment writes per second
 - "Reservation path" p99 < 500 ms covers entry-token validation, idempotency claim and inventory hold; the PSP call is the separate payment-confirmation step
 - Target regions: 3 (us-east-1, eu-west-1, ap-south-1)
@@ -69,7 +69,7 @@ Additional assumptions made:
 |---|---|---|
 | Inventory counter store | Redis `DECR` with Lua script | Atomic, sub-millisecond; avoids DB hot row |
 | Queue technology | Kafka | Already operated; supports replay, ordered partitions |
-| Waiting room | Virtual queue backed by sharded Redis sorted sets (score = arrival time + jitter) | O(log N) enqueue; 24 primaries (≈1M joins/s after shard imbalance, ~2x headroom) cover the 500K/s peak, approximate FIFO, no DB involved; position polls are CDN-cached |
+| Waiting room | Virtual queue backed by sharded Redis sorted sets (score = arrival time + jitter) | O(log N) enqueue; 24 primaries (≈0.8M joins/s after shard imbalance, ~1.6x headroom) cover the 500K/s peak, approximate FIFO, no DB involved; position polls are CDN-cached |
 | Hold release | Expiry-index sorted set swept by a reaper; the hold is pinned before the PSP call and confirmed after it | Durable and idempotent; keyspace expiry events are lossy and arrive after the key is gone |
 | Payment idempotency | UUID idempotency key per reservation, stored in Redis + sent to PSP | Prevents double-charge on retry |
 | Consistency model | Strong for inventory decrement; eventual for read counts | Covers the strict guarantees; allows cache reads for browse |

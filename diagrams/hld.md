@@ -26,7 +26,7 @@ All 10M users hit the same entry point: the CDN. No request goes directly to any
 - When a drop opens, users join a Redis Sorted Set (member = user or device ID, score = arrival_timestamp_ms + jitter) with `ZADD NX`, sharded across 128 sorted sets on a dedicated 24-primary waiting-room Redis cluster, and receive a signed ticket carrying their score
 - Position is computed by the client from a public status object (`admitted_up_to_score`, `admit_rate`) cached at the CDN for 2 seconds, so 10M waiting users generate no origin load
 - A dispatcher advances the admitted-score watermark about 10 times per second. A client whose score is under the watermark calls `enter` and gets a **signed entry token** (JWT, 5-minute TTL, bound to user_id + device fingerprint)
-- The admission rate N is the lower of the reservation capacity and the PSP rate cap, is reduced while Kafka consumer lag or errors are rising, and stops once outstanding tokens exceed remaining inventory; at sell-out the cached status flips to `sold_out` for every waiting user
+- The admission rate N is the lower of the reservation capacity and the PSP rate cap, is reduced while Kafka consumer lag or errors are rising, and pauses once admitted-but-unused users inside the 5-minute claim window exceed 1.5× remaining inventory; at sell-out the cached status flips to `sold_out` for every waiting user
 - This converts an uncontrolled stampede into a metered, ordered flow
 
 ---

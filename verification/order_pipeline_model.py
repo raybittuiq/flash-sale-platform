@@ -5,7 +5,7 @@ batched idempotent inserts, the per-item sold-count guard, dead-letter and refun
 
 Flags:
   count_new   : the guard increments `sold` by the number of rows actually inserted (not events in batch)
-  tombstone   : a refund writes a row (status=refunded) under the same idempotency key, so a late
+  tomb_txn    : a refusal writes a row under the same idempotency key in the SAME transaction as the inserts, so a late
                 duplicate event hits ON CONFLICT DO NOTHING
 """
 import sys
