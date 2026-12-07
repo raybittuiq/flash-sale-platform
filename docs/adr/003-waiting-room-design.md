@@ -13,9 +13,9 @@ Without traffic shaping at the edge, 10M simultaneous users hit the reservation 
 ## Decision
 
 Implement a **virtual waiting room** backed by a **Redis Sorted Set**:
-- Member: `user_id:session_id` (or a device-fingerprint-based ID for pre-auth users)
+- Member: `user_id` (or a device-fingerprint-based ID for pre-auth users) — never a per-session ID, so `ZADD NX` really gives one place per user
 - Score: `arrival_timestamp_ms + random(0, 500)` (adds jitter within the same 500ms arrival window)
-- The room is split into **128 sorted sets** (`wr:{drop_id:n}`, n = hash(session) % 128) on a **dedicated waiting-room Redis Cluster** of 16 primaries, separate from the inventory cluster, so write load scales with the number of primaries
+- The room is split into **128 sorted sets** (`wr:{drop_id:n}`, n = hash(member) % 128, so one user always maps to one shard) on a **dedicated waiting-room Redis Cluster** of 16 primaries, separate from the inventory cluster, so write load scales with the number of primaries
 - **Join**: `ZADD NX` (one place per user/device) and a **signed ticket** carrying the score is returned
 - **Status**: a public `{admitted_up_to_score, admit_rate, state}` object (`state` = open, paused or sold_out), cached at the CDN for 2 s, from which each client computes its own position and learns of a sell-out without any per-user work
 - A **slot dispatcher** runs every 100ms and advances `admitted_up_to_score` to admit about N/10 more users, where N = min(reservation-service capacity, PSP rate cap ÷ expected conversion), reduced while Kafka lag or the error rate is rising, and stopped once outstanding entry tokens exceed remaining inventory × 1.5

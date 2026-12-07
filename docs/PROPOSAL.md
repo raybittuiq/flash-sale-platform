@@ -100,7 +100,7 @@ All static assets, catalog pages, and event detail pages are cached at the CDN. 
 
 The waiting room is the first line of defense against the thundering herd. When a drop goes live:
 
-1. **Join** — after the bot challenge, `POST /waiting-room/join` does `ZADD NX` into one of 128 sorted sets (score = `arrival_ms + random(0, 500)`; `NX` gives one place per user/device) and returns a **signed ticket** containing that score. This is the only per-user write at arrival.
+1. **Join** — after the bot challenge, `POST /waiting-room/join` does `ZADD NX` into one of 128 sorted sets (member = user ID, or a device ID before login; shard = hash(member) % 128, so the same user always lands on the same shard and `NX` gives exactly one place per user/device; score = `arrival_ms + random(0, 500)`) and returns a **signed ticket** containing that score. This is the only per-user write at arrival.
 2. **Status (CDN-cached)** — `GET /waiting-room/status` returns one small public object, `{admitted_up_to_score, admit_rate, state}` (`state` is `open`, `paused` or `sold_out`), identical for every user and cached at the CDN for 2 seconds. The client computes its own position from its ticket score, so 10M waiting users cost the origin nothing. Polling is adaptive: every ~30 s when far back, every 2 s near the front, always with jitter (10M users at a 20 s average interval is 500K requests/sec, all CDN hits).
 3. **Admission** — a **slot dispatcher** runs every 100 ms and advances `admitted_up_to_score` just far enough to admit `N/10` more users (it counts them with one `ZCOUNT` per shard per tick, ~1.3K ops/sec). `N = min(reservation-service capacity, PSP rate cap ÷ expected conversion rate)`, and it is cut back while Kafka consumer lag or the error rate is rising. Admission is also bounded by inventory: it pauses once the entry tokens outstanding exceed remaining units × 1.5 (some admitted users abandon), so we never admit far more people than there are units. When the counter is 0 and no live hold can still return a unit, `state` flips to `sold_out` and all 10M waiting clients show "sold out" from the CDN cache instead of waiting or calling `enter`.
 4. **Claim** — when a client sees its score at or below the watermark, it calls `POST /waiting-room/enter` with its ticket. The service checks the signature and watermark and mints an **entry token** (signed JWT, 5-minute TTL, bound to user + device, one per ticket via `SET NX`). Only admitted users ever reach this endpoint, about N per second.
@@ -108,7 +108,7 @@ The waiting room is the first line of defense against the thundering herd. When 
 
 This converts an uncontrolled stampede into a metered flow. It also gives a natural kill switch: stop issuing entry tokens to pause the sale.
 
-Redis sorted set sizing: 10M members × ~150 bytes each (member, score and skip-list overhead) ≈ 1.5 GB in total, about 12 MB per shard, so memory is not the constraint — write throughput is. One Redis primary executes commands on a single thread (≈100K `ZADD`/sec), so one key could never take the arrival rate. The peak is 500K requests/sec in total, so 10M members take at least 20 seconds to accumulate, and the join rate is at most ~500K/sec. The room is therefore split into 128 sorted sets (`wr:{drop_id:n}`, n = hash(session) % 128) on a **dedicated waiting-room Redis Cluster** of 16 primaries (≈1.6M `ZADD`/sec, about 3x headroom over 500K/sec), separate from the inventory cluster so a stampede on the queue can never slow inventory decrements. Throughput scales with the number of primaries, not keys; 128 logical shards leave room to add primaries later without re-keying.
+Redis sorted set sizing: 10M members × ~150 bytes each (member, score and skip-list overhead) ≈ 1.5 GB in total, about 12 MB per shard, so memory is not the constraint — write throughput is. One Redis primary executes commands on a single thread (≈100K `ZADD`/sec), so one key could never take the arrival rate. The peak is 500K requests/sec in total, so 10M members take at least 20 seconds to accumulate, and the join rate is at most ~500K/sec. The room is therefore split into 128 sorted sets (`wr:{drop_id:n}`, n = hash(member) % 128) on a **dedicated waiting-room Redis Cluster** of 16 primaries (≈1.6M `ZADD`/sec, about 3x headroom over 500K/sec), separate from the inventory cluster so a stampede on the queue can never slow inventory decrements. Throughput scales with the number of primaries, not keys; 128 logical shards leave room to add primaries later without re-keying.
 
 **Rate Limiting**
 
@@ -177,7 +177,7 @@ This runs as a single atomic operation in Redis. No race condition is possible �
 A single popular item creates a single hot key. Redis handles ~100K ops/sec on a single key, but we can shard further:
 
 - **Counter sharding (not needed at the stated scale; a later safety valve)**: one slot sustains ~100K simple Redis ops/sec and the peak is ~10K reservations/sec (~40K Redis ops/sec), so a single counter is enough. If a hotter item ever needs more, split the counter into N sub-counters, each with its **own** hash tag (`inventory:{drop_id:k}:item_id`, with that shard's hold keys and expiry index under the same tag) so they land on different nodes — a shared `{drop_id}` tag would keep them all on one node and gain nothing. The shard number is encoded in the `reservation_id` so `Confirm`/`Release` find the right shard. Requests route by `hash(user_id) % N`, each shard holds `total_inventory / N` units, and a shard that reads 0 is probed against the others before the caller is told SOLD_OUT.
-- **Local reservation cache**: each reservation service pod maintains an in-process mini-counter for a small number of units (e.g., 100 per pod). It batch-claims these from Redis periodically and can serve reservations from local state without hitting Redis for every request. If a pod crashes, unclaimed units are released back by the reconciliation job.
+- **Rejected — per-pod local unit cache**: letting each pod batch-claim units and serve reservations from memory would bypass the hold, expiry index and `Confirm`/`Release` accounting (a crashed pod's units would be invisible until reconciliation) and make the sold-out signal inexact, all to save load that one slot already handles.
 
 ---
 
@@ -278,7 +278,7 @@ Orders require cross-table ACID transactions (order + payment in one commit). Po
 **Scheduled Drops (predictable)**
 
 30 minutes before a known drop:
-1. Kubernetes HPA is manually overridden via a pre-scale job: reservation service scaled to 3x normal pod count
+1. Kubernetes HPA is manually overridden via a pre-scale job: reservation service scaled to 3x normal pod count, and the waiting-room service scaled to its join-burst size (hundreds of pods); the waiting-room Redis cluster is already at its full 16 primaries
 2. Redis Cluster is pre-seeded with inventory counter (`SET inventory:{drop_id}:item_id 50000`)
 3. CDN cache warmer runs against all catalog/event pages
 4. Database connection pools at their upper bounds, confirmed healthy
@@ -287,7 +287,7 @@ Orders require cross-table ACID transactions (order + payment in one commit). Po
 
 **Unscheduled Spikes (viral/bot-driven)**
 
-The virtual waiting room acts as a natural buffer — it absorbs traffic before it reaches the reservation service. Autoscaling can respond within 2–3 minutes while the waiting room holds users.
+The virtual waiting room acts as a natural buffer — it absorbs traffic before it reaches the reservation service. Autoscaling can respond within 2–3 minutes while the waiting room holds users. The waiting-room join tier is the first thing a viral spike hits, so it cannot rely on autoscaling alone: it keeps warm capacity (3.1) and the edge sheds excess joins with a cached "try again in N seconds" page (clients retry with jitter) until it catches up.
 
 Autoscale signals, per component (each tier scales on the signal that actually measures its own backlog):
 1. **Reservation Service and Waiting Room Service** (request-serving tiers): in-flight requests per pod and p95 latency — these rise within seconds of a surge
@@ -319,13 +319,13 @@ CPU is a trailing indicator. Under a sudden 250x spike, the CPU metric seen by t
 
 **Warm Capacity**
 
-For scheduled drops: reservation service is pre-scaled (see 2.7). For unscheduled: maintain a minimum of 2x normal pod count at all times during peak hours (e.g., 8 AM – midnight in each region). The cost is a fraction of the risk of a cold autoscale during a viral event.
+For scheduled drops: reservation service is pre-scaled (see 2.7). For unscheduled: maintain a minimum of 2x normal pod count at all times during peak hours (e.g., 8 AM – midnight in each region). The waiting-room service keeps a floor sized for ~100K join rps (about 50 pods), and the waiting-room Redis cluster is always at its full 16 primaries, because live resharding is too slow to rely on mid-spike. Joins beyond what the floor can serve are shed at the edge (WAF/CDN) with a cached retry page until autoscaling catches up in under 3 minutes. The cost is a fraction of the risk of a cold autoscale during a viral event.
 
 ---
 
 ### 3.2 Sharding and Partitioning
 
-**Inventory counters**: Sharded across Redis Cluster nodes. Additional counter-level sharding (N sub-counters per item) for extreme hot keys as described in 2.3.
+**Inventory counters**: different drops and items spread across Redis Cluster primaries, but one item's counter, holds and expiry index share a hash tag and live on one primary (enough for ~10K reservations/sec). Sub-counter sharding for a hotter item is described in 2.3.
 
 **Kafka partitions**: 64 partitions on `order.created`. Partitioned by `user_id`. Max throughput per partition at 1MB/s message rate; 64 partitions ≈ 64MB/s, well above what 50K orders/drop needs.
 
@@ -363,11 +363,11 @@ For scheduled drops: reservation service is pre-scaled (see 2.7). For unschedule
 **Client-side (browser/mobile):**
 - Exponential backoff starting at 1s, max 30s, with **full jitter**: sleep = random(0, min(30s, 1s × 2^attempt))
 - Max 5 retries for transient errors (5xx, timeout); no retry on 4xx
-- Waiting room position is preserved across retries (token is re-validated, not re-queued)
+- Waiting room position is preserved across retries (the ticket is re-validated, not re-queued)
 
 **Internal service-to-service:**
 - Reservation Service → Redis: 3 retries, 50ms base, 2x multiplier, full jitter
-- Reservation Service → PSP: 2 retries, 500ms base, no more (PSP has its own rate limits; aggressive retries make it worse)
+- Reservation Service → PSP: 2 retries, 500ms base, only on fast failures (connection errors, 5xx). A timeout is never retried inline: the hold is pinned and reconciliation resolves it with the same idempotency key (the PSP has its own rate limits; aggressive retries make it worse)
 - Order Worker → PostgreSQL: 5 retries, 100ms base, 2x multiplier, capped at 5s
 
 **Preventing retry storms:**
@@ -383,10 +383,12 @@ For scheduled drops: reservation service is pre-scaled (see 2.7). For unschedule
 
 | Boundary | Threshold | Half-open probe |
 |---|---|---|
-| Reservation Service → Redis | 10 failures in 10s | 1 request every 5s |
-| Reservation Service → PSP | 5 timeouts in 30s | 1 request every 10s |
-| Order Worker → Postgres | 10 failures in 10s | 1 request every 5s |
+| Reservation Service → Redis | > 50% failures over 5s (min 50 calls) | 1 request every 5s |
+| Reservation Service → PSP | > 20% timeouts or errors over 10s (min 100 calls) | 1 request every 10s |
+| Order Worker → Postgres | > 50% failures over 10s (min 20 calls) | 1 request every 5s |
 | API Gateway → Reservation Service | p99 > 2s for 20s | Gradual traffic shift |
+
+Thresholds are failure rates over a window with a minimum call volume, not fixed counts: at 10K+ calls/sec a fixed count such as "10 failures" would trip on ordinary noise.
 
 **Bulkheads (thread/goroutine pool isolation):**
 - PSP calls run in a separate goroutine pool (max 200 concurrent per pod) — a PSP slowdown doesn't block reservation logic. The fleet-wide ceiling is rate × timeout (4,500/s × 5 s ≈ 22K in-flight in the worst case), divided across pods
@@ -394,7 +396,7 @@ For scheduled drops: reservation service is pre-scaled (see 2.7). For unschedule
 - Read traffic (catalog, browsing) is handled by separate pods from the reservation path — a read overload cannot exhaust reservation service resources
 
 **Timeouts:**
-- API Gateway → Reservation Service: 1s hard timeout
+- API Gateway → Reservation Service: 1s hard timeout on `/reserve` (the hold step); 8s on `/checkout` (5s PSP timeout plus margin), otherwise the gateway would cut off payments the PSP is still processing
 - Reservation Service → Redis: 100ms
 - Reservation Service → PSP: 5s (PSP's own SLA)
 - Order Worker → Postgres: 2s
@@ -425,7 +427,7 @@ For scheduled drops: reservation service is pre-scaled (see 2.7). For unschedule
 
 **PSP idempotency:** Most major PSPs (Stripe, Braintree, Adyen) support idempotency keys on charge requests. We set the key to our internal `idempotency_key` UUID. If we retry after a timeout, the PSP returns the original charge result — no double charge.
 
-**Kafka consumer idempotency:** Order Worker uses Kafka's `isolation.level=read_committed` and checks for existing order by `idempotency_key` before inserting. The `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING` Postgres pattern handles the rare race condition between parallel consumers.
+**Kafka consumer idempotency:** Order Worker commits Kafka offsets only after the Postgres transaction commits (`enable.auto.commit=false`), so a crash replays the event, and the insert is idempotent: it checks for an existing order by `idempotency_key` before inserting. The `INSERT ... ON CONFLICT (idempotency_key) DO NOTHING` Postgres pattern handles the rare race condition between parallel consumers.
 
 ---
 
@@ -436,17 +438,17 @@ For scheduled drops: reservation service is pre-scaled (see 2.7). For unschedule
 | Payment succeeded, order write failed | PSP returns charge_id, but the Kafka publish or the Postgres insert fails | Kafka publish fails: event goes to an outbox that reconciliation re-publishes (charge and idempotency key are known). Postgres insert fails: Order Worker retries; idempotency key prevents re-charge or duplicate order; dead-letter queue for manual review after 5 retries |
 | Reservation TTL expired during payment | Hold passes its expiry score in `holds:{drop_id}:item_id` | Reaper returns the unit. The PSP timeout (5 s) is far below the TTL (10 min), so this is rare; if a charge still succeeds late, `Confirm` finds the hold gone, the charge is voided/refunded and the user is sent back to the waiting room |
 | Queue consumer crash mid-processing | Kafka offset not committed | Consumer group rebalance; event reprocessed (idempotency prevents duplicate order) |
-| PSP timeout, outcome unknown | No response within 5s | Store event in reconciliation queue; async PSP status check; if charge exists → create order; if no charge → release hold |
+| PSP timeout, outcome unknown | No response within 5s | Pin the hold (the reaper cannot release it); store the event in the reconciliation queue; async PSP status check by idempotency key; if a charge exists → `Confirm` and create the order; if no charge → `Release` the hold |
 | Redis node failure | Redis Cluster detects and elects new primary | < 30s failover; in-flight reservations during this window may fail (returned as 503, user retries). Replication is asynchronous, so the new primary can be missing the last second of decrements: token issuance stays paused and the counter is re-derived before reopening (see below) |
 | Database write failure | Postgres returns error | Order Worker retries with backoff; falls back to dead-letter topic after max retries; reconciliation job detects and alerts |
 
 **Reconciliation Job (runs every 5 minutes):**
 - Cross-checks: PSP charges (via PSP reporting API) vs. orders in Postgres vs. inventory decrements in Redis
 - Alerts on: charge with no order, order with no charge, inventory counter below zero, inventory counter mismatch with confirmed orders
-- Can auto-resolve: order with no Kafka event (re-publishes); hold with no payment (releases inventory)
+- Can auto-resolve: order with no Kafka event (re-publishes); pinned hold whose PSP check shows a charge (confirms it) or no charge (releases it)
 
 **Counter re-derivation after a Redis failover (the "no oversell" backstop):**
-- Pause token issuance, then wait for in-flight payments to drain (longer than the 5 s PSP timeout).
+- Pause the drop: no new entry tokens, and existing tokens are rejected at the gateway so no new `/reserve` can race the re-seed. Then wait for in-flight payments to drain (longer than the 5 s PSP timeout).
 - Re-seed the counter as `initial_inventory − confirmed_orders (Postgres) − charges the PSP shows that are not yet orders`. Unpaid holds are lost on purpose: their owners simply have to re-reserve, and a late successful charge is voided because `Confirm` finds no hold.
 - Final guard in Postgres: the Order Worker inserts orders in batches and, in the same transaction, runs `UPDATE item_inventory SET sold = sold + n WHERE item_id = ? AND sold + n <= total`. This is one update per batch (not per order), so the hot-row problem does not return. Orders that would exceed the total are dead-lettered and refunded.
 
@@ -507,20 +509,19 @@ What would break first as load grows, in order: the PSP rate limit (raise it or 
 
 ### 4.1 Load and Chaos Testing Plan
 
-**Three test profiles (see scripts/load_test.js for the spike profile):**
+**Three test profiles (see scripts/load_test.js).** All are modelled as an *arrival rate* (iterations per second), not as virtual users: a VU is not a request rate (50K VUs with a couple of seconds of think time is only ~25K req/sec), so VU counts cannot represent a 500K req/sec peak.
 
 **Spike Test** (most critical):
-- Ramp from 100 → 50,000 VUs in 30 seconds (mimics a drop opening)
-- Hold at 50,000 VUs for 5 minutes
-- Ramp down over 2 minutes
-- Assert: p99 < 500ms, zero oversell, error rate < 0.1%
+- Ramp from ~2% to the target rate in 30 seconds (mimics a drop opening), hold for 5 minutes, ramp down over 2 minutes
+- Target: 500K iterations/sec in total. One k6 instance sustains roughly 5–10K/sec, so the full run is distributed (~100 instances via the k6 operator, each started with `TARGET_RPS`)
+- Assert: reservation hold p99 < 500ms, checkout p99 < 3s, zero oversell (verified by reconciliation), error rate < 0.1%
 
 **Soak Test**:
-- 2,000 VUs (normal steady state) for 4 hours
+- Constant 2,000 iterations/sec (normal steady state) for 4 hours
 - Checks: memory leaks, goroutine leaks, Redis key expiry behavior, Kafka consumer lag drift
 
 **Stress Test**:
-- Ramp to 100,000 VUs (2x peak); find the breaking point
+- Ramp to 1,000,000 iterations/sec (2x peak); find the breaking point
 - Identify which component fails first (expected: Redis connection pool at extreme load)
 - Verify graceful degradation at breaking point (waiting room, not 500 errors)
 

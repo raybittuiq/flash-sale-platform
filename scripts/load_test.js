@@ -5,15 +5,21 @@
  *   POST /reserve   inventory hold          p99 < 500 ms
  *   POST /checkout  payment confirmation    p99 < 3 s (dominated by the PSP)
  *
+ * Load is an ARRIVAL RATE (iterations per second), not a VU count: a VU is not a request
+ * rate, so VUs cannot represent a 500K req/sec peak. TARGET_RPS is per k6 instance; one
+ * instance sustains roughly 5-10K/sec, so the full 500K/sec peak runs distributed
+ * (about 100 instances, e.g. the k6 operator), each started with the same settings.
+ *
  * Tests three scenarios:
- *   1. Spike: 30-second ramp to 50K VUs (mimics a drop opening)
- *   2. Soak:  2K VUs for 4 hours (steady state; catches leaks)
- *   3. Stress: ramp to 100K VUs (find the breaking point)
+ *   1. Spike:  30-second ramp to TARGET_RPS, hold 5 min (mimics a drop opening)
+ *   2. Soak:   constant 2,000/sec for 4 hours (steady state; catches leaks)
+ *   3. Stress: ramp to 2x TARGET_RPS (find the breaking point)
  *
  * Usage:
  *   k6 run scripts/load_test.js                    # spike (default)
  *   k6 run -e PROFILE=soak scripts/load_test.js    # soak
  *   k6 run -e PROFILE=stress scripts/load_test.js  # stress
+ *   k6 run -e TARGET_RPS=8000 scripts/load_test.js # per-instance rate (default 5000)
  *
  * Prerequisites:
  *   - k6 installed: https://k6.io/docs/get-started/installation/
@@ -27,7 +33,7 @@
  */
 
 import http from "k6/http";
-import { check, sleep } from "k6";
+import { check } from "k6";
 import { Counter, Rate, Trend } from "k6/metrics";
 import { uuidv4 } from "https://jslib.k6.io/k6-utils/1.4.0/index.js";
 
@@ -42,19 +48,27 @@ const totalReservations = new Counter("total_reservation_attempts");
 // ─── Configuration ───
 const BASE_URL = __ENV.BASE_URL || "http://localhost:8080";
 const PROFILE = __ENV.PROFILE || "spike";
+const TARGET_RPS = Number(__ENV.TARGET_RPS || 5000); // iterations/sec for THIS k6 instance
 
 // ─── Load profiles ───
 const PROFILES = {
   spike: {
-    startVUs: 100,
-    // Ramp from 100 → 50K VUs in 30 seconds (the thundering herd moment)
-    // Hold at 50K for 5 minutes (the drop window)
-    // Ramp down over 2 minutes
-    stages: [
-      { duration: "30s", target: 50000 },
-      { duration: "5m", target: 50000 },
-      { duration: "2m", target: 0 },
-    ],
+    // Ramp from ~2% to TARGET_RPS in 30 seconds (the thundering herd moment)
+    // Hold for 5 minutes (the drop window), then ramp down over 2 minutes
+    scenarios: {
+      spike: {
+        executor: "ramping-arrival-rate",
+        startRate: Math.max(1, Math.round(TARGET_RPS / 50)),
+        timeUnit: "1s",
+        preAllocatedVUs: Math.round(TARGET_RPS / 2),
+        maxVUs: TARGET_RPS * 3,
+        stages: [
+          { duration: "30s", target: TARGET_RPS },
+          { duration: "5m", target: TARGET_RPS },
+          { duration: "2m", target: 0 },
+        ],
+      },
+    },
     thresholds: {
       "reservation_latency_ms{type:reservation}": ["p(99)<500"],
       "checkout_latency_ms{type:checkout}": ["p(99)<3000"],
@@ -67,11 +81,16 @@ const PROFILES = {
   soak: {
     // Sustained normal load for 4 hours — catches memory leaks, goroutine leaks,
     // Redis key expiry issues, Kafka consumer lag drift.
-    stages: [
-      { duration: "2m", target: 2000 },
-      { duration: "4h", target: 2000 },
-      { duration: "2m", target: 0 },
-    ],
+    scenarios: {
+      soak: {
+        executor: "constant-arrival-rate",
+        rate: 2000,
+        timeUnit: "1s",
+        duration: "4h",
+        preAllocatedVUs: 1000,
+        maxVUs: 6000,
+      },
+    },
     thresholds: {
       "reservation_latency_ms{type:reservation}": ["p(99)<300"],
       reservation_success_rate: ["rate>0.995"],
@@ -82,15 +101,23 @@ const PROFILES = {
   stress: {
     // Find the breaking point. Expected: graceful degradation (503/429) not crashes (5xx).
     // Waiting room should activate and hold users, not return uncontrolled errors.
-    stages: [
-      { duration: "2m", target: 10000 },
-      { duration: "2m", target: 25000 },
-      { duration: "2m", target: 50000 },
-      { duration: "2m", target: 75000 },
-      { duration: "2m", target: 100000 },
-      { duration: "5m", target: 100000 },
-      { duration: "2m", target: 0 },
-    ],
+    scenarios: {
+      stress: {
+        executor: "ramping-arrival-rate",
+        startRate: Math.max(1, Math.round(TARGET_RPS / 10)),
+        timeUnit: "1s",
+        preAllocatedVUs: TARGET_RPS,
+        maxVUs: TARGET_RPS * 6,
+        stages: [
+          { duration: "2m", target: Math.round(TARGET_RPS * 0.5) },
+          { duration: "2m", target: TARGET_RPS },
+          { duration: "2m", target: Math.round(TARGET_RPS * 1.5) },
+          { duration: "2m", target: TARGET_RPS * 2 },
+          { duration: "5m", target: TARGET_RPS * 2 },
+          { duration: "2m", target: 0 },
+        ],
+      },
+    },
     thresholds: {
       // At stress levels we don't assert p99 — we're looking for failure modes.
       server_error_rate: ["rate<0.05"], // Up to 5% 5xx acceptable at breaking point
@@ -121,9 +148,6 @@ export default function () {
   check(waitingRoomRes, {
     "healthcheck 200": (r) => r.status === 200,
   });
-
-  // Brief wait to simulate realistic user think time before clicking Reserve.
-  sleep(Math.random() * 2);
 
   // ── Step 2: Attempt a reservation ──
   const reservePayload = JSON.stringify({
@@ -199,9 +223,6 @@ export default function () {
       "checkout not a server error": (r) => r.status < 500,
       "reservation_id present": () => reservationId !== null,
     });
-
-    // Simulate user staying on confirmation page for a moment.
-    sleep(1 + Math.random() * 2);
   }
 }
 

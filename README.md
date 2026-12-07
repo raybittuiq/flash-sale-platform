@@ -144,11 +144,12 @@ This repository contains the design and its supporting scripts; there is no runn
 
 ```bash
 # Prerequisites: k6 installed (https://k6.io/docs/get-started/installation/)
-BASE_URL=https://staging.example.com k6 run scripts/load_test.js                  # spike (default)
+BASE_URL=https://staging.example.com TARGET_RPS=5000 k6 run scripts/load_test.js   # spike (default)
 BASE_URL=https://staging.example.com k6 run -e PROFILE=soak scripts/load_test.js  # soak
 BASE_URL=https://staging.example.com k6 run -e PROFILE=stress scripts/load_test.js
 
-# Spike profile: ramps from 100 → 50,000 VUs in 30s, holds 5 min, ramps down
+# Arrival-rate model (iterations/sec, not VUs). TARGET_RPS is per k6 instance (default 5000);
+# the 500K/sec peak needs ~100 instances (k6 operator). Spike: ramp in 30s, hold 5 min, ramp down.
 # Outputs: p50, p95, p99 latency; reservation success rate; error rate
 ```
 
